@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["kakitome", "kakitome-load", "kakitome-receive", "kakitome-verify"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+license = "MIT"
+repository = "https://github.com/pleme-io/kakitome"
+homepage = "https://github.com/pleme-io/kakitome"
+authors = ["pleme-io"]
+description = "kakitome (registered mail): a delivery-proof test harness. Numbered load, a receipt ledger, and a verifier that proves count-in == count-out per sink under faults."
+
+[workspace.dependencies]
+kakitome = { path = "kakitome", version = "0.1.0" }
+vendaval = { git = "https://github.com/pleme-io/vendaval", rev = "8db74cf4ed32831b4b1fbe5e061bcad93071e25b" }
+shikumi = "0.1"
+tsunagu = "0.1.13"
+async-nats = "0.53"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+object_store = { version = "0.13", features = ["aws", "gcp", "azure"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "fs", "time", "sync", "signal"] }
+futures = "0.3"
+bytes = "1"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+clap = { version = "4", features = ["derive", "env"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+prometheus-client = "0.26"
+url = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tempfile = "3"
+blake3 = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true

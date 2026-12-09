@@ -1,0 +1,26 @@
+[package]
+name = "kakitome"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "kakitome core: record keys, message ids, the receipt ledger, key extraction and the verifier's output shapes."
+
+[dependencies]
+vendaval.workspace = true
+shikumi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+blake3.workspace = true
+
+[lints]
+workspace = true

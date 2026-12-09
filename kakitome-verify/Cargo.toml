@@ -1,0 +1,43 @@
+[package]
+name = "kakitome-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "kakitome verify: reads the receipt ledger and each sink's delivered keys and proves count-in == count-out per sink, with a required positive control."
+
+[[bin]]
+name = "kakitome-verify"
+path = "src/main.rs"
+
+[dependencies]
+kakitome.workspace = true
+vendaval.workspace = true
+shikumi.workspace = true
+tsunagu.workspace = true
+async-nats.workspace = true
+reqwest.workspace = true
+object_store.workspace = true
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+kakitome-load = { path = "../kakitome-load" }
+kakitome-receive = { path = "../kakitome-receive" }
+
+[lints]
+workspace = true

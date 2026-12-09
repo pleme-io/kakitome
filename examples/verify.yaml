@@ -1,0 +1,38 @@
+ledgers:
+  - /data/ledger.jsonl
+require_sealed: true
+positive_control: 1/0/10-19
+max_duplicates: 0
+timeout_ms: 30000
+sinks:
+  - name: receiver
+    source:
+      receiver_http:
+        url: http://kakitome-receive:8080
+  - name: stream
+    source:
+      jetstream:
+        url: nats://nats:4222
+        stream: LOAD
+  - name: warehouse
+    source:
+      clickhouse:
+        url: http://clickhouse:8123/
+        query: SELECT producer, incarnation, sequence FROM events WHERE ts > now() - INTERVAL 1 HOUR
+        user: reader
+        password_file: /secrets/clickhouse/password
+  - name: lake
+    source:
+      object_store:
+        url: s3://bucket/load/
+        options:
+          region: us-east-1
+        format: auto
+  - name: search
+    source:
+      splunk:
+        url: https://search:8089
+        search: search index=load sourcetype=load
+        token_file: /secrets/search/token
+        earliest: -2h
+        latest: now

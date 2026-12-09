@@ -1,0 +1,38 @@
+[package]
+name = "kakitome-load"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "kakitome load: a numbered producer at a dialed rate that records every acknowledged key in a receipt ledger."
+
+[[bin]]
+name = "kakitome-load"
+path = "src/main.rs"
+
+[dependencies]
+kakitome.workspace = true
+shikumi.workspace = true
+tsunagu.workspace = true
+async-nats.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+
+[lints]
+workspace = true

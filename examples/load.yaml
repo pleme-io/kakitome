@@ -1,0 +1,18 @@
+producer: 1
+incarnation: next
+rate_per_s: 500
+burst: 50
+stop:
+  duration_s: 300
+payload_bytes: 512
+max_in_flight: 128
+ledger: /data/ledger.jsonl
+planted_gap:
+  first: 1000
+  last: 1009
+output:
+  nats:
+    url: nats://nats:4222
+    subject: load.events
+    ack_timeout_ms: 5000
+    max_attempts: 3

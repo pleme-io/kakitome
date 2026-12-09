@@ -1,0 +1,186 @@
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use kakitome::ledger::{Ledger, Outcome};
+use kakitome_load::config::{Incarnation, LoadConfig, NatsOutput, Output, PlantedGap, Stop};
+use kakitome_verify::config::{SinkConfig, Source, VerifyConfig};
+use tsunagu::ShutdownController;
+
+struct Server {
+    child: Child,
+    url: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn nats_server_binary() -> Option<PathBuf> {
+    let found = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("nats-server"))
+            .find(|p| p.is_file())
+    });
+    if found.is_none() && std::env::var("KAKITOME_REQUIRE_NATS").as_deref() == Ok("1") {
+        panic!("KAKITOME_REQUIRE_NATS=1 and no nats-server on PATH");
+    }
+    found
+}
+
+async fn start(bin: &Path, store: &Path) -> Server {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let child = Command::new(bin)
+        .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
+        .arg(store)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("nats://127.0.0.1:{port}");
+    for _ in 0..100 {
+        if async_nats::connect(url.as_str()).await.is_ok() {
+            return Server { child, url };
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nats-server did not come up at {url}");
+}
+
+fn load_cfg(url: &str, ledger: &Path, incarnation: Incarnation, planted: Option<PlantedGap>) -> LoadConfig {
+    LoadConfig {
+        producer: 4,
+        incarnation,
+        rate_per_s: 5_000,
+        burst: 50,
+        stop: Stop::Count(500),
+        max_in_flight: 32,
+        payload_bytes: 256,
+        ledger: ledger.to_path_buf(),
+        planted_gap: planted,
+        output: Output::Nats(NatsOutput {
+            url: url.into(),
+            subject: "load.events".into(),
+            ack_timeout_ms: 5_000,
+            max_attempts: 3,
+            creds_file: None,
+        }),
+        ..LoadConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
+    let Some(bin) = nats_server_binary() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&bin, &dir.path().join("js")).await;
+    let client = async_nats::connect(server.url.as_str()).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let mut stream = js
+        .create_stream(async_nats::jetstream::stream::Config {
+            name: "LOAD".into(),
+            subjects: vec!["load.>".into()],
+            duplicate_window: Duration::from_secs(120),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ledger = dir.path().join("ledger.jsonl");
+    let ctl = ShutdownController::manual();
+    let first = kakitome_load::execute(
+        &load_cfg(&server.url, &ledger, Incarnation::Next, Some(PlantedGap { first: 10, last: 14 })),
+        &ctl,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.incarnation, 0);
+    assert_eq!(first.ledger.acked, 495);
+    assert_eq!(first.ledger.planted, 5);
+
+    let second = kakitome_load::execute(&load_cfg(&server.url, &ledger, Incarnation::Next, None), &ctl)
+        .await
+        .unwrap();
+    assert_eq!(second.incarnation, 1);
+    assert_eq!(second.ledger.acked, 500);
+
+    let refused = kakitome_load::execute(&load_cfg(&server.url, &ledger, Incarnation::Fixed(1), None), &ctl).await;
+    assert!(refused.is_err());
+
+    let l = Ledger::read(&ledger).unwrap();
+    assert!(l.seal_agrees());
+    let acked: Vec<_> = l.with(Outcome::Acked).collect();
+    assert_eq!(acked.len(), 995);
+    let mut seqs: Vec<u64> = acked.iter().map(|e| e.stream_seq.unwrap()).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!(seqs, (1..=995).collect::<Vec<_>>());
+    assert_eq!(stream.info().await.unwrap().state.messages, 995);
+
+    let cfg = VerifyConfig {
+        ledgers: vec![ledger.clone()],
+        positive_control: Some("4/1/100-199".parse().unwrap()),
+        sinks: vec![SinkConfig {
+            name: "stream".into(),
+            source: Source::Jetstream {
+                url: server.url.clone(),
+                stream: "LOAD".into(),
+                first_seq: None,
+                last_seq: None,
+                creds_file: None,
+            },
+        }],
+        timeout_ms: 5_000,
+        ..VerifyConfig::default()
+    };
+    let v = kakitome_verify::verify(&cfg).await.unwrap();
+    assert!(v.clean, "{:?}", v.report);
+    assert_eq!(v.report.sinks[0].report.delivered, 995);
+    assert_eq!(v.ensaio.acked.len(), 1000);
+    assert!(v.ensaio.acked.iter().filter(|k| k.stream_seq.is_some()).count() == 995);
+
+    let victim = acked.iter().find(|e| e.incarnation == 1 && e.sequence == 321).unwrap();
+    assert!(stream.delete_message(victim.stream_seq.unwrap()).await.unwrap());
+    let v = kakitome_verify::verify(&cfg).await.unwrap();
+    assert!(!v.clean);
+    let r = &v.report.sinks[0].report;
+    assert_eq!(r.missing, 1);
+    let k = r.missing_keys[0];
+    assert_eq!((k.producer, k.incarnation, k.first, k.last), (4, 1, 321, 321));
+    assert_eq!(r.missing_stream.len(), 1);
+    assert_eq!(r.missing_stream[0].first, victim.stream_seq.unwrap());
+}
+
+#[tokio::test]
+async fn republish_with_the_same_msg_id_is_deduplicated() {
+    let Some(bin) = nats_server_binary() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&bin, &dir.path().join("js")).await;
+    let client = async_nats::connect(server.url.as_str()).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: "DEDUP".into(),
+        subjects: vec!["load.>".into()],
+        duplicate_window: Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    let ctl = ShutdownController::manual();
+    let mut cfg = load_cfg(&server.url, &ledger, Incarnation::Fixed(0), None);
+    cfg.stop = Stop::Count(50);
+    kakitome_load::execute(&cfg, &ctl).await.unwrap();
+    let other = dir.path().join("other.jsonl");
+    cfg.ledger = other;
+    kakitome_load::execute(&cfg, &ctl).await.unwrap();
+    let mut s = js.get_stream("DEDUP").await.unwrap();
+    assert_eq!(s.info().await.unwrap().state.messages, 50);
+}

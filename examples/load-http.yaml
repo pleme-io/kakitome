@@ -1,0 +1,13 @@
+producer: 2
+incarnation:
+  fixed: 0
+rate_per_s: 200
+stop:
+  count: 60000
+ledger: /data/ledger.jsonl
+output:
+  http:
+    url: http://collector:8088/services/collector/event
+    body_template: '{"event":{"msg_id":"{{msg_id}}","producer":{{producer}},"incarnation":{{incarnation}},"sequence":{{sequence}},"pad":"{{pad}}"},"sourcetype":"load"}'
+    secret_headers:
+      Authorization: /secrets/collector/authorization

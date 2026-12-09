@@ -1,0 +1,6 @@
+producer: 3
+rate_per_s: 100
+stop:
+  count: 10000
+ledger: /data/ledger.jsonl
+output: stdout

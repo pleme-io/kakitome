@@ -1,0 +1,37 @@
+[package]
+name = "kakitome-receive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "kakitome receive: a sink that records every record key it is handed, over HTTP or TCP lines, and exposes them and its counters."
+
+[[bin]]
+name = "kakitome-receive"
+path = "src/main.rs"
+
+[dependencies]
+kakitome.workspace = true
+shikumi.workspace = true
+tsunagu.workspace = true
+axum.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+prometheus-client.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest.workspace = true
+
+[lints]
+workspace = true

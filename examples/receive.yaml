@@ -1,0 +1,5 @@
+http:
+  listen: 0.0.0.0:8080
+tcp:
+  listen: 0.0.0.0:5514
+output: /data/received.jsonl
