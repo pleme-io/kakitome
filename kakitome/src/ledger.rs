@@ -29,6 +29,10 @@ pub struct LedgerEntry {
     pub stream_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink: Option<String>,
 }
 
 impl LedgerEntry {
@@ -240,7 +244,22 @@ mod tests {
             acked_at: None,
             stream_seq: Some(seq + 100),
             error: None,
+            event_time_ns: None,
+            sink: None,
         }
+    }
+
+    #[test]
+    fn event_time_and_sink_round_trip_and_old_lines_still_parse() {
+        let mut e = entry(4, Outcome::Acked);
+        e.event_time_ns = Some(1_700_000_000_000_000_001);
+        e.sink = Some("a".into());
+        let line = serde_json::to_string(&e).unwrap();
+        assert!(line.contains("\"event_time_ns\":1700000000000000001"), "{line}");
+        let l = Ledger::parse(Path::new("x"), &format!("{line}\n")).unwrap();
+        assert_eq!(l.entries[0], e);
+        let old = "{\"producer\":1,\"incarnation\":0,\"sequence\":1,\"outcome\":\"acked\",\"published_at\":\"t\"}\n";
+        assert_eq!(Ledger::parse(Path::new("x"), old).unwrap().entries[0].event_time_ns, None);
     }
 
     #[test]

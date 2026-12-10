@@ -127,6 +127,7 @@ async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
         positive_control: Some("4/1/100-199".parse().unwrap()),
         sinks: vec![SinkConfig {
             name: "stream".into(),
+            load_sink: None,
             source: Source::Jetstream {
                 url: server.url.clone(),
                 stream: "LOAD".into(),

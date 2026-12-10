@@ -8,5 +8,5 @@ pub mod ledger;
 pub mod output;
 
 pub use error::Error;
-pub use key::{GapSpec, KeyRecord, MsgId};
+pub use key::{GapSpec, KeyRecord, MsgId, ReceivedKey};
 pub use vendaval::ledger::{RecordKey, SeqRange, StreamId};

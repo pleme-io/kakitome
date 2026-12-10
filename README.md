@@ -48,14 +48,19 @@ A record body (the default HTTP template, the NATS payload and the stdout line):
 ```
 
 On NATS the `Nats-Msg-Id` header is the message id, so a retried publish is
-deduplicated by the stream. One ledger line per record:
+deduplicated by the stream. One ledger line per record and HTTP sink:
 
 ```json
-{"producer":1,"incarnation":0,"sequence":42,"outcome":"acked","published_at":"…","acked_at":"…","stream_seq":9001}
+{"producer":1,"incarnation":0,"sequence":42,"outcome":"acked","published_at":"…","acked_at":"…","stream_seq":9001,"event_time_ns":1767225600000000000,"sink":"collector"}
 ```
 
 `outcome` is `acked`, `unacked` (with `error`) or `planted` (never sent on
-purpose). `<ledger>.sealed` holds the counts when the run ends.
+purpose). `event_time_ns` is the record's event time: the send time, or the
+backfill clock. `sink` names the HTTP sink when the output names one.
+`<ledger>.sealed` holds the counts when the run ends.
+
+With a `shape`, a record also carries its variant's fields, and its length is
+the variant's `length` within `length_jitter`.
 
 Key extraction is the same everywhere: an object with numeric
 `producer`/`incarnation`/`sequence`, or a `msg_id` string, found at any depth,
@@ -76,16 +81,49 @@ files: [`examples/`](examples/).
 | `start_sequence` | `0` | first sequence |
 | `rate_per_s`, `burst` | `100`, `10` | leaky bucket: steady rate, catch-up allowance |
 | `stop` | `{count: 1000}` | or `{duration_s: N}`; SIGTERM drains and seals |
-| `payload_bytes` | `256` | record size, padded |
+| `payload_bytes` | `256` | record size, padded; a `shape` variant's `length` replaces it |
 | `max_in_flight` | `64` | concurrent unacknowledged sends |
 | `ledger` | `ledger.jsonl` | the receipt ledger |
 | `planted_gap` | none | `{first, last}`: sequences recorded `planted` and never sent |
-| `output` | `stdout` | `stdout`, `{nats: {url, subject, ack_timeout_ms, max_attempts, creds_file}}` or `{http: {url, body_template, headers, secret_headers, timeout_ms, max_attempts}}` |
+| `output` | `stdout` | `stdout`, `{nats: {url, subject, ack_timeout_ms, max_attempts, creds_file}}`, `{http: {…}}` or `{http_sinks: [{name, …}]}` |
 | `linger_s` | `0` | stay alive after sealing |
+| `shape` | none | a measured workload: a weighted mix of record variants and a rate curve |
+| `backfill` | none | event times from a past range instead of now |
+
+| `http` field | Default | Meaning |
+|---|---|---|
+| `url` | required | `POST` target |
+| `name` | none | the ledger's `sink`; required and unique in `http_sinks` |
+| `body_template` | the record JSON | one record's body |
+| `headers`, `secret_headers` | none | header values, or files that hold them |
+| `timeout_ms`, `max_attempts` | `5000`, `3` | a retry resends the same records |
+| `batch` | none | `{records, format, linger_ms}`: up to `records` per request, `ndjson` (default) or `json_array`, sent when full or `linger_ms` (default `200`) after its first record |
+
+`http_sinks` sends every record to every sink and writes one ledger line per
+record and sink. A batch is acked only when its request returns 2xx; then
+each of its records gets an `acked` line. Records go out in the largest batch
+any sink asks for.
+
+| `shape` field | Default | Meaning |
+|---|---|---|
+| `seed` | `1` | seeds the mix, the jitter and the rate curve |
+| `variants` | required | `[{weight, length, fields}]`: picked by `weight`; `fields` are string values added to the record |
+| `length_jitter` | `0` | +/- bytes around a variant's `length`, padded with `pad` |
+| `rate_quantiles` | none | `[{q, value}]`: once per second the rate is `rate_per_s` times a value drawn from this curve over its median (q 0.5) |
+
+| `backfill` field | Meaning |
+|---|---|
+| `from_unix_s`, `until_unix_s` | the event-time range; the run ends at `until_unix_s` |
+| `density_per_s` | records per second of event time |
+| `wall_rate_per_s` | records per second sent; replaces `rate_per_s` |
+
+With `backfill`, `stop` does not apply and the rate curve is not used.
 
 A `body_template` takes `{{producer}}`, `{{incarnation}}`, `{{sequence}}`,
-`{{msg_id}}`, `{{sent_at}}` and `{{pad}}`, and is refused at load unless it
-renders to JSON that carries the record key.
+`{{msg_id}}`, `{{sent_at}}`, `{{pad}}`, `{{event_time_rfc3339_nanos}}`,
+`{{event_time_unix_nanos}}` and `{{field.NAME}}` for a shape field. It is
+refused at load unless it renders to JSON that carries the record key, for
+every shape variant, and every `{{field.NAME}}` is a field of every variant.
 </details>
 
 <details><summary>receive</summary>
@@ -94,7 +132,7 @@ renders to JSON that carries the record key.
 |---|---|---|
 | `http.listen` | `0.0.0.0:8080` | `POST` any path: one object, an array, NDJSON, gzip |
 | `tcp.listen` | off | newline-framed lines (syslog over TCP) |
-| `output` | `received.jsonl` | one key per line; a request is answered after its keys are written |
+| `output` | `received.jsonl` | one key and its `received_at_ns` per line; a request is answered after its keys are written |
 </details>
 
 <details><summary>verify</summary>
@@ -106,7 +144,12 @@ renders to JSON that carries the record key.
 | `positive_control` | required | `producer/incarnation/first-last`: a delivered range the checker must report missing when it is removed |
 | `max_duplicates` | `0` | the `report` exit-code bound |
 | `timeout_ms` | `30000` | per sink request |
-| `sinks` | required | `{name, source}` list |
+| `sinks` | required | `{name, source, load_sink}` list; `load_sink` judges the sink against the records that load HTTP sink acked (default: acked by any) |
+| `window` | none | `{from_unix_s, until_unix_s}`: judge only records with an event time in the range; without `until_unix_s`, up to the newest record the sink holds, so a reader still behind is not loss |
+
+With a receiver source, the `report` gives each sink `minutes`: per minute of
+receive time, the records received and the mean and max lag (receive time
+minus event time, seconds). A `window` needs a ledger with event times.
 
 | Source | Reads |
 |---|---|

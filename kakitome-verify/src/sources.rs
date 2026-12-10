@@ -4,7 +4,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use kakitome::config::read_secret;
 use kakitome::extract::{Extracted, extract_key, keys_in_text};
-use kakitome::{MsgId, RecordKey};
+use kakitome::key::received_in_text;
+use kakitome::{MsgId, ReceivedKey, RecordKey};
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde_json::Value;
 
@@ -90,22 +91,41 @@ pub fn decode_object(name: &str, bytes: &[u8], format: ObjectFormat) -> Result<S
     }
 }
 
-pub async fn fetch(sink: &str, source: &Source, timeout: Duration) -> Result<Extracted, VerifyError> {
-    let f = fail(sink);
-    match source {
-        Source::ReceiverFile { path } => {
-            let text = std::fs::read_to_string(path).map_err(|source| kakitome::Error::Read {
-                path: path.clone(),
-                source,
-            })?;
-            Ok(keys_in_text(&text))
-        }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fetched {
+    pub extracted: Extracted,
+    pub received: Vec<ReceivedKey>,
+}
+
+pub async fn fetch(sink: &str, source: &Source, timeout: Duration) -> Result<Fetched, VerifyError> {
+    let text = match source {
+        Source::ReceiverFile { path } => std::fs::read_to_string(path).map_err(|source| kakitome::Error::Read {
+            path: path.clone(),
+            source,
+        })?,
         Source::ReceiverHttp { url } => {
             let c = http_client(timeout, None)?;
             let u = format!("{}/keys", url.trim_end_matches('/'));
-            let r = c.get(u).send().await.map_err(|e| f(e.to_string()))?;
-            Ok(keys_in_text(&body_of(sink, r).await?))
+            let r = c.get(u).send().await.map_err(|e| fail(sink)(e.to_string()))?;
+            body_of(sink, r).await?
         }
+        other => {
+            return Ok(Fetched {
+                extracted: keys(sink, other, timeout).await?,
+                received: Vec::new(),
+            });
+        }
+    };
+    Ok(Fetched {
+        extracted: keys_in_text(&text),
+        received: received_in_text(&text),
+    })
+}
+
+async fn keys(sink: &str, source: &Source, timeout: Duration) -> Result<Extracted, VerifyError> {
+    let f = fail(sink);
+    match source {
+        Source::ReceiverFile { .. } | Source::ReceiverHttp { .. } => Ok(Extracted::default()),
         Source::Clickhouse {
             url,
             query,

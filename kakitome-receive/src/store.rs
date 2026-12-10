@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use kakitome::{KeyRecord, RecordKey};
+use kakitome::event::now_unix_ns;
+use kakitome::{ReceivedKey, RecordKey};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -18,17 +19,17 @@ pub struct Store {
     tx: mpsc::Sender<Op>,
 }
 
-fn encode(keys: &[RecordKey]) -> Result<Vec<u8>, serde_json::Error> {
-    let mut out = Vec::with_capacity(keys.len() * 56);
+fn encode(keys: &[RecordKey], received_at_ns: u64) -> Result<Vec<u8>, serde_json::Error> {
+    let mut out = Vec::with_capacity(keys.len() * 80);
     for k in keys {
-        serde_json::to_writer(&mut out, &KeyRecord::from(*k))?;
+        serde_json::to_writer(&mut out, &ReceivedKey::new(*k, received_at_ns))?;
         out.push(b'\n');
     }
     Ok(out)
 }
 
 async fn write(file: &mut File, keys: &[RecordKey]) -> Result<(), String> {
-    let bytes = encode(keys).map_err(|e| e.to_string())?;
+    let bytes = encode(keys, now_unix_ns()).map_err(|e| e.to_string())?;
     file.write_all(&bytes).await.map_err(|e| e.to_string())?;
     file.flush().await.map_err(|e| e.to_string())
 }
@@ -117,6 +118,9 @@ mod tests {
         let e = keys_in_text(std::str::from_utf8(&snap).unwrap());
         assert_eq!(e.keys.len(), 3);
         assert_eq!(e.rejected, 0);
+        let r = kakitome::key::received_in_text(std::str::from_utf8(&snap).unwrap());
+        assert_eq!(r.len(), 3);
+        assert!(r.iter().all(|k| k.received_at_ns > 1_600_000_000_000_000_000));
         drop(s);
         h.await.unwrap().unwrap();
         let (s2, h2) = Store::open(&p).unwrap();

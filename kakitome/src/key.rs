@@ -30,6 +30,39 @@ impl From<KeyRecord> for RecordKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceivedKey {
+    pub producer: u64,
+    pub incarnation: u64,
+    pub sequence: u64,
+    pub received_at_ns: u64,
+}
+
+impl ReceivedKey {
+    #[must_use]
+    pub const fn new(k: RecordKey, received_at_ns: u64) -> Self {
+        Self {
+            producer: k.producer,
+            incarnation: k.incarnation,
+            sequence: k.sequence,
+            received_at_ns,
+        }
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> RecordKey {
+        RecordKey::new(self.producer, self.incarnation, self.sequence)
+    }
+}
+
+#[must_use]
+pub fn received_in_text(text: &str) -> Vec<ReceivedKey> {
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<ReceivedKey>(l.trim()).ok())
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MsgId(pub RecordKey);
 
@@ -177,6 +210,14 @@ mod tests {
         assert!(!g.contains(RecordKey::new(1, 0, 8)));
         assert!(!g.contains(RecordKey::new(1, 1, 6)));
         assert!(!g.contains(RecordKey::new(2, 0, 6)));
+    }
+
+    #[test]
+    fn received_lines_carry_their_receive_time() {
+        let text = "{\"producer\":1,\"incarnation\":0,\"sequence\":2,\"received_at_ns\":9}\n{\"producer\":1,\"incarnation\":0,\"sequence\":3}\n";
+        let r = received_in_text(text);
+        assert_eq!(r, vec![ReceivedKey::new(RecordKey::new(1, 0, 2), 9)]);
+        assert_eq!(r[0].key(), RecordKey::new(1, 0, 2));
     }
 
     #[test]

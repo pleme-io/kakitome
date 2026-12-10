@@ -1,0 +1,13 @@
+producer: 5
+ledger: /data/ledger.jsonl
+max_in_flight: 32
+backfill:
+  from_unix_s: 1767225600
+  until_unix_s: 1767229200
+  density_per_s: 1000
+  wall_rate_per_s: 40000
+output:
+  http:
+    url: http://collector:8088/ingest
+    body_template: '{"time":{{event_time_unix_nanos}},"msg_id":"{{msg_id}}","pad":"{{pad}}"}'
+    batch: {records: 1000}

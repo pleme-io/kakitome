@@ -4,13 +4,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use kakitome::config::read_secret;
 use kakitome::event::{BodyTemplate, Event};
-use kakitome::{MsgId, RecordKey};
+use kakitome::MsgId;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::LoadError;
-use crate::config::{HttpOutput, NatsOutput};
+use crate::config::{BatchFormat, HttpOutput, NatsOutput};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivery {
@@ -39,8 +39,31 @@ impl Delivery {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub sink: Option<String>,
+    pub deliveries: Vec<Delivery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batching {
+    pub records: usize,
+    pub linger: Duration,
+}
+
+impl Batching {
+    pub const SINGLE: Self = Self {
+        records: 1,
+        linger: Duration::ZERO,
+    };
+}
+
 pub trait Transport {
-    fn send(&self, key: RecordKey, event: Event) -> impl Future<Output = Delivery>;
+    fn batching(&self) -> Batching {
+        Batching::SINGLE
+    }
+
+    fn send(&self, events: &[Event]) -> impl Future<Output = Vec<Sent>>;
 }
 
 pub struct Nats {
@@ -73,13 +96,26 @@ impl Nats {
 }
 
 impl Transport for Nats {
-    async fn send(&self, key: RecordKey, event: Event) -> Delivery {
+    async fn send(&self, events: &[Event]) -> Vec<Sent> {
+        let mut deliveries = Vec::with_capacity(events.len());
+        for e in events {
+            deliveries.push(self.publish(e).await);
+        }
+        vec![Sent {
+            sink: None,
+            deliveries,
+        }]
+    }
+}
+
+impl Nats {
+    async fn publish(&self, event: &Event) -> Delivery {
         let body = match event.to_json() {
             Ok(b) => Bytes::from(b),
             Err(e) => return Delivery::failed(e),
         };
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", MsgId(key).to_string().as_str());
+        headers.insert("Nats-Msg-Id", MsgId(event.key()).to_string().as_str());
         let mut last = String::new();
         for _ in 0..self.max_attempts {
             let ack = match self
@@ -104,9 +140,12 @@ impl Transport for Nats {
 
 pub struct Http {
     client: reqwest::Client,
+    name: Option<String>,
     url: String,
     template: BodyTemplate,
     max_attempts: u32,
+    batch: Option<(usize, BatchFormat)>,
+    batching: Batching,
 }
 
 impl Http {
@@ -136,18 +175,35 @@ impl Http {
             .timeout(Duration::from_millis(cfg.timeout_ms))
             .build()
             .map_err(|e| LoadError::Connect(e.to_string()))?;
+        let batch = cfg
+            .batch
+            .map(|b| (usize::try_from(b.records).unwrap_or(usize::MAX).max(1), b.format));
+        let batching = cfg.batch.map_or(Batching::SINGLE, |b| Batching {
+            records: batch.map_or(1, |(n, _)| n),
+            linger: Duration::from_millis(b.linger_ms),
+        });
         Ok(Self {
             client,
+            name: cfg.name.clone(),
             url: cfg.url.clone(),
             template: cfg.body_template.clone(),
             max_attempts: cfg.max_attempts,
+            batch,
+            batching,
         })
     }
-}
 
-impl Transport for Http {
-    async fn send(&self, _key: RecordKey, event: Event) -> Delivery {
-        let body = self.template.render(&event);
+    #[must_use]
+    pub fn body(&self, events: &[Event]) -> String {
+        let rendered = events.iter().map(|e| self.template.render(e));
+        match self.batch {
+            None => rendered.collect::<Vec<_>>().join("\n"),
+            Some((_, BatchFormat::Ndjson)) => rendered.map(|r| r + "\n").collect(),
+            Some((_, BatchFormat::JsonArray)) => format!("[{}]", rendered.collect::<Vec<_>>().join(",")),
+        }
+    }
+
+    async fn post(&self, body: String) -> Delivery {
         let mut last = String::new();
         for _ in 0..self.max_attempts {
             match self.client.post(&self.url).body(body.clone()).send().await {
@@ -157,6 +213,59 @@ impl Transport for Http {
             }
         }
         Delivery::failed(last)
+    }
+}
+
+impl Transport for Http {
+    fn batching(&self) -> Batching {
+        self.batching
+    }
+
+    async fn send(&self, events: &[Event]) -> Vec<Sent> {
+        let per = self.batch.map_or(1, |(n, _)| n);
+        let mut deliveries = Vec::with_capacity(events.len());
+        for chunk in events.chunks(per) {
+            let d = self.post(self.body(chunk)).await;
+            deliveries.extend(std::iter::repeat_n(d, chunk.len()));
+        }
+        vec![Sent {
+            sink: self.name.clone(),
+            deliveries,
+        }]
+    }
+}
+
+pub struct Fanout {
+    sinks: Vec<Http>,
+}
+
+impl Fanout {
+    pub fn new(cfgs: &[HttpOutput]) -> Result<Self, LoadError> {
+        Ok(Self {
+            sinks: cfgs.iter().map(Http::new).collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl Transport for Fanout {
+    fn batching(&self) -> Batching {
+        let records = self.sinks.iter().map(|s| s.batching.records).max().unwrap_or(1);
+        let linger = self
+            .sinks
+            .iter()
+            .filter(|s| s.batching.records > 1)
+            .map(|s| s.batching.linger)
+            .min()
+            .unwrap_or(Duration::ZERO);
+        Batching { records, linger }
+    }
+
+    async fn send(&self, events: &[Event]) -> Vec<Sent> {
+        futures::future::join_all(self.sinks.iter().map(|s| s.send(events)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -176,8 +285,8 @@ impl<W> Lines<W> {
     }
 }
 
-impl<W: AsyncWrite + Unpin> Transport for Lines<W> {
-    async fn send(&self, _key: RecordKey, event: Event) -> Delivery {
+impl<W: AsyncWrite + Unpin> Lines<W> {
+    async fn write(&self, event: &Event) -> Delivery {
         let mut line = match event.to_json() {
             Ok(b) => b,
             Err(e) => return Delivery::failed(e),
@@ -191,5 +300,18 @@ impl<W: AsyncWrite + Unpin> Transport for Lines<W> {
             },
             Err(e) => Delivery::failed(e),
         }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Transport for Lines<W> {
+    async fn send(&self, events: &[Event]) -> Vec<Sent> {
+        let mut deliveries = Vec::with_capacity(events.len());
+        for e in events {
+            deliveries.push(self.write(e).await);
+        }
+        vec![Sent {
+            sink: None,
+            deliveries,
+        }]
     }
 }

@@ -1,0 +1,36 @@
+producer: 4
+rate_per_s: 2000
+burst: 200
+stop:
+  duration_s: 600
+max_in_flight: 16
+ledger: /data/ledger.jsonl
+planted_gap:
+  first: 1000
+  last: 1009
+shape:
+  seed: 1
+  length_jitter: 40
+  variants:
+    - {weight: 500, length: 760, fields: {component: api, action: read_item, status: '200'}}
+    - {weight: 420, length: 640, fields: {component: auth, action: login, status: '200'}}
+    - {weight: 120, length: 480, fields: {component: auth, action: check_token, status: '200'}}
+    - {weight: 4, length: 780, fields: {component: api, action: read_item, status: '404'}}
+    - {weight: 1, length: 660, fields: {component: auth, action: login, status: '401'}}
+  rate_quantiles:
+    - {q: 0.0, value: 6300}
+    - {q: 0.1, value: 11500}
+    - {q: 0.5, value: 13500}
+    - {q: 0.9, value: 15900}
+    - {q: 1.0, value: 23400}
+output:
+  http_sinks:
+    - name: collector
+      url: http://collector:8088/ingest
+      body_template: '{"time":"{{event_time_rfc3339_nanos}}","msg_id":"{{msg_id}}","component":"{{field.component}}","action":"{{field.action}}","status":{{field.status}},"pad":"{{pad}}"}'
+      batch: {records: 200, format: ndjson, linger_ms: 200}
+      secret_headers:
+        Authorization: /secrets/collector/authorization
+    - name: warehouse
+      url: http://warehouse:8123/ingest
+      batch: {records: 500, format: json_array}

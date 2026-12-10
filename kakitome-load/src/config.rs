@@ -7,6 +7,8 @@ use kakitome::ledger::Ledger;
 use kakitome::{Error, SeqRange};
 use serde::{Deserialize, Serialize};
 
+use crate::shape::Shape;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Incarnation {
@@ -48,9 +50,54 @@ pub struct NatsOutput {
     pub creds_file: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchFormat {
+    #[default]
+    Ndjson,
+    JsonArray,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    pub records: u32,
+    #[serde(default)]
+    pub format: BatchFormat,
+    #[serde(default = "defaults::linger_ms")]
+    pub linger_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backfill {
+    pub from_unix_s: u64,
+    pub until_unix_s: u64,
+    pub density_per_s: u32,
+    pub wall_rate_per_s: u32,
+}
+
+impl Backfill {
+    #[must_use]
+    pub fn records(&self) -> Option<u64> {
+        self.until_unix_s
+            .checked_sub(self.from_unix_s)?
+            .checked_mul(u64::from(self.density_per_s))
+    }
+
+    #[must_use]
+    pub fn event_time_ns(&self, index: u64) -> u64 {
+        let base = u128::from(self.from_unix_s) * 1_000_000_000;
+        let step = u128::from(index) * 1_000_000_000 / u128::from(self.density_per_s.max(1));
+        u64::try_from(base + step).unwrap_or(u64::MAX)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpOutput {
+    #[serde(default)]
+    pub name: Option<String>,
     pub url: String,
     #[serde(default)]
     pub body_template: BodyTemplate,
@@ -62,6 +109,8 @@ pub struct HttpOutput {
     pub timeout_ms: u64,
     #[serde(default = "defaults::max_attempts")]
     pub max_attempts: u32,
+    #[serde(default)]
+    pub batch: Option<Batch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +118,7 @@ pub struct HttpOutput {
 pub enum Output {
     Nats(NatsOutput),
     Http(HttpOutput),
+    HttpSinks(Vec<HttpOutput>),
     Stdout,
 }
 
@@ -82,9 +132,12 @@ mod defaults {
     pub const fn max_attempts() -> u32 {
         3
     }
+    pub const fn linger_ms() -> u64 {
+        200
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoadConfig {
     pub producer: u64,
@@ -99,6 +152,8 @@ pub struct LoadConfig {
     pub planted_gap: Option<PlantedGap>,
     pub output: Output,
     pub linger_s: u64,
+    pub shape: Option<Shape>,
+    pub backfill: Option<Backfill>,
 }
 
 impl Default for LoadConfig {
@@ -122,6 +177,8 @@ impl shikumi::TieredConfig for LoadConfig {
             planted_gap: None,
             output: Output::Stdout,
             linger_s: 0,
+            shape: None,
+            backfill: None,
         }
     }
 
@@ -138,6 +195,49 @@ impl shikumi::TieredConfig for LoadConfig {
 }
 
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+const MAX_BATCH: u32 = 100_000;
+
+impl LoadConfig {
+    #[must_use]
+    pub fn records(&self) -> Option<u64> {
+        match (self.backfill, self.stop) {
+            (Some(b), _) => b.records(),
+            (None, Stop::Count(n)) => Some(n),
+            (None, Stop::DurationS(_)) => None,
+        }
+    }
+
+    fn validate_http(&self, h: &HttpOutput) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::ConfigInvalid(m));
+        if url::Url::parse(&h.url).is_err() {
+            return bad("output.http.url is not a URL".into());
+        }
+        if h.max_attempts == 0 || h.timeout_ms == 0 {
+            return bad("output.http max_attempts and timeout_ms must be at least 1".into());
+        }
+        if let Some(b) = h.batch {
+            if b.records == 0 || b.records > MAX_BATCH {
+                return bad(format!("output.http.batch.records must be 1..={MAX_BATCH}"));
+            }
+        }
+        let wanted = h.body_template.fields();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let Some(shape) = &self.shape else {
+            return bad("body_template uses {{field.*}} but no shape is set".into());
+        };
+        for (i, v) in shape.variants.iter().enumerate() {
+            if let Some(f) = wanted.iter().find(|f| !v.fields.contains_key(*f)) {
+                return bad(format!("body_template uses {{{{field.{f}}}}} but shape.variants[{i}] has no `{f}`"));
+            }
+            h.body_template
+                .check_with(&v.fields)
+                .map_err(|e| Error::ConfigInvalid(format!("shape.variants[{i}]: {e}")))?;
+        }
+        Ok(())
+    }
+}
 
 impl Validate for LoadConfig {
     fn validate(&self) -> Result<(), Error> {
@@ -159,6 +259,24 @@ impl Validate for LoadConfig {
             }
             _ => {}
         }
+        if let Some(b) = self.backfill {
+            if b.density_per_s == 0 || b.wall_rate_per_s == 0 {
+                return bad("backfill density_per_s and wall_rate_per_s must be at least 1");
+            }
+            match b.records() {
+                Some(0) | None => return bad("backfill.until_unix_s must be after from_unix_s"),
+                Some(n) if self.start_sequence.checked_add(n).is_none() => {
+                    return bad("start_sequence + backfill records overflows");
+                }
+                Some(_) => {}
+            }
+            if b.until_unix_s.checked_mul(1_000_000_000).is_none() {
+                return bad("backfill.until_unix_s is out of range");
+            }
+        }
+        if let Some(shape) = &self.shape {
+            shape.validate(MAX_PAYLOAD)?;
+        }
         if let Some(g) = self.planted_gap {
             if SeqRange::new(g.first, g.last).is_none() {
                 return bad("planted_gap.first must not exceed planted_gap.last");
@@ -166,7 +284,7 @@ impl Validate for LoadConfig {
             if g.first < self.start_sequence {
                 return bad("planted_gap starts before start_sequence");
             }
-            if let Stop::Count(n) = self.stop {
+            if let Some(n) = self.records() {
                 if g.last >= self.start_sequence.saturating_add(n) {
                     return bad("planted_gap ends after the last sequence the run sends");
                 }
@@ -181,12 +299,18 @@ impl Validate for LoadConfig {
                     return bad("output.nats max_attempts and ack_timeout_ms must be at least 1");
                 }
             }
-            Output::Http(h) => {
-                if url::Url::parse(&h.url).is_err() {
-                    return bad("output.http.url is not a URL");
+            Output::Http(h) => self.validate_http(h)?,
+            Output::HttpSinks(hs) => {
+                if hs.is_empty() {
+                    return bad("output.http_sinks must name at least one sink");
                 }
-                if h.max_attempts == 0 || h.timeout_ms == 0 {
-                    return bad("output.http max_attempts and timeout_ms must be at least 1");
+                let mut names = std::collections::BTreeSet::new();
+                for h in hs {
+                    match h.name.as_deref() {
+                        Some(n) if !n.is_empty() && names.insert(n) => {}
+                        _ => return bad("every output.http_sinks entry needs a unique, non-empty name"),
+                    }
+                    self.validate_http(h)?;
                 }
             }
             Output::Stdout => {}
@@ -266,6 +390,56 @@ output:
     }
 
     #[test]
+    fn shape_batch_backfill_and_sinks_parse() {
+        let c = p(r#"
+shape:
+  seed: 3
+  length_jitter: 20
+  variants:
+    - {weight: 9, length: 600, fields: {action: read, status: '200'}}
+    - {weight: 1, length: 800, fields: {action: write, status: '500'}}
+  rate_quantiles: [{q: 0.0, value: 5}, {q: 0.5, value: 10}, {q: 1.0, value: 20}]
+backfill: {from_unix_s: 1700000000, until_unix_s: 1700000060, density_per_s: 100, wall_rate_per_s: 5000}
+output:
+  http_sinks:
+    - name: a
+      url: 'http://a/'
+      body_template: '{"msg_id":"{{msg_id}}","action":"{{field.action}}","status":{{field.status}},"time":"{{event_time_rfc3339_nanos}}"}'
+      batch: {records: 50}
+    - name: b
+      url: 'http://b/'
+      batch: {records: 10, format: json_array, linger_ms: 5}
+"#).unwrap();
+        assert_eq!(c.records(), Some(6_000));
+        assert_eq!(c.backfill.unwrap().event_time_ns(150), 1_700_000_001_500_000_000);
+        let Output::HttpSinks(hs) = &c.output else { panic!("not sinks") };
+        assert_eq!(hs[0].batch, Some(Batch { records: 50, format: BatchFormat::Ndjson, linger_ms: 200 }));
+        assert_eq!(hs[1].batch.unwrap().format, BatchFormat::JsonArray);
+        assert_eq!(c.shape.unwrap().variants.len(), 2);
+    }
+
+    #[test]
+    fn shape_batch_backfill_and_sinks_refusals() {
+        let variants = "shape: {variants: [{weight: 1, length: 10, fields: {action: read}}]}\n";
+        for y in [
+            "output: {http: {url: 'http://x/', body_template: '{\"msg_id\":\"{{msg_id}}\",\"a\":\"{{field.action}}\"}'}}".to_owned(),
+            format!("{variants}output: {{http: {{url: 'http://x/', body_template: '{{\"msg_id\":\"{{{{msg_id}}}}\",\"a\":\"{{{{field.other}}}}\"}}'}}}}"),
+            "shape: {variants: [{weight: 1, length: 10, fields: {n: 'x'}}]}\noutput: {http: {url: 'http://x/', body_template: '{\"msg_id\":\"{{msg_id}}\",\"n\":{{field.n}}}'}}".to_owned(),
+            "output: {http: {url: 'http://x/', batch: {records: 0}}}".to_owned(),
+            "output: {http_sinks: []}".to_owned(),
+            "output: {http_sinks: [{url: 'http://a/'}]}".to_owned(),
+            "output: {http_sinks: [{name: a, url: 'http://a/'}, {name: a, url: 'http://b/'}]}".to_owned(),
+            "backfill: {from_unix_s: 10, until_unix_s: 10, density_per_s: 1, wall_rate_per_s: 1}".to_owned(),
+            "backfill: {from_unix_s: 10, until_unix_s: 20, density_per_s: 0, wall_rate_per_s: 1}".to_owned(),
+            "backfill: {from_unix_s: 0, until_unix_s: 10, density_per_s: 1, wall_rate_per_s: 1}\nplanted_gap: {first: 5, last: 10}".to_owned(),
+            "shape: {variants: [], extra: 1}".to_owned(),
+        ] {
+            assert!(p(&y).is_err(), "accepted: {y}");
+        }
+        assert!(p(&format!("{variants}output: {{http: {{url: 'http://x/', body_template: '{{\"msg_id\":\"{{{{msg_id}}}}\",\"a\":\"{{{{field.action}}}}\"}}'}}}}")).is_ok());
+    }
+
+    #[test]
     fn invalid_values_are_refused() {
         for y in [
             "rate_per_s: 0",
@@ -296,6 +470,8 @@ output:
             acked_at: None,
             stream_seq: None,
             error: None,
+            event_time_ns: None,
+            sink: None,
         });
         l
     }

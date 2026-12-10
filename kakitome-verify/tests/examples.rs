@@ -10,7 +10,7 @@ fn example(name: &str) -> PathBuf {
 
 #[test]
 fn every_example_config_parses_and_validates() {
-    for name in ["load.yaml", "load-http.yaml", "load-stdout.yaml"] {
+    for name in ["load.yaml", "load-http.yaml", "load-stdout.yaml", "load-shape.yaml", "load-backfill.yaml"] {
         kakitome::config::load::<LoadConfig>(&example(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
     kakitome::config::load::<ReceiveConfig>(&example("receive.yaml")).unwrap();

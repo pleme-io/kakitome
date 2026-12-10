@@ -1,5 +1,6 @@
 pub mod config;
 pub mod run;
+pub mod shape;
 pub mod transport;
 
 use std::path::Path;
@@ -39,6 +40,10 @@ pub async fn execute(cfg: &LoadConfig, shutdown: &ShutdownController) -> Result<
         }
         Output::Http(h) => {
             let t = transport::Http::new(h)?;
+            run::run(cfg, incarnation, &t, &mut ledger, shutdown.token()).await?
+        }
+        Output::HttpSinks(hs) => {
+            let t = transport::Fanout::new(hs)?;
             run::run(cfg, incarnation, &t, &mut ledger, shutdown.token()).await?
         }
         Output::Stdout => {

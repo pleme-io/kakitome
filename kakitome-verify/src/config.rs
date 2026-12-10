@@ -81,6 +81,17 @@ mod defaults {
 pub struct SinkConfig {
     pub name: String,
     pub source: Source,
+    #[serde(default)]
+    pub load_sink: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    #[serde(default)]
+    pub from_unix_s: Option<u64>,
+    #[serde(default)]
+    pub until_unix_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +103,7 @@ pub struct VerifyConfig {
     pub max_duplicates: u64,
     pub timeout_ms: u64,
     pub sinks: Vec<SinkConfig>,
+    pub window: Option<Window>,
 }
 
 impl Default for VerifyConfig {
@@ -109,6 +121,7 @@ impl shikumi::TieredConfig for VerifyConfig {
             max_duplicates: 0,
             timeout_ms: 30_000,
             sinks: Vec::new(),
+            window: None,
         }
     }
 
@@ -140,10 +153,27 @@ impl Validate for VerifyConfig {
         if self.timeout_ms == 0 {
             return bad("timeout_ms must be at least 1".into());
         }
+        if let Some(w) = self.window {
+            if let (Some(a), Some(b)) = (w.from_unix_s, w.until_unix_s) {
+                if a >= b {
+                    return bad("window.from_unix_s must be before until_unix_s".into());
+                }
+            }
+            if [w.from_unix_s, w.until_unix_s]
+                .iter()
+                .flatten()
+                .any(|s| s.checked_mul(1_000_000_000).is_none())
+            {
+                return bad("window bounds are out of range".into());
+            }
+        }
         let mut names = BTreeSet::new();
         for s in &self.sinks {
             if s.name.is_empty() || !names.insert(s.name.as_str()) {
                 return bad(format!("sink name `{}` is empty or repeated", s.name));
+            }
+            if s.load_sink.as_deref().is_some_and(str::is_empty) {
+                return bad(format!("sink {}: load_sink is empty", s.name));
             }
             match &s.source {
                 Source::Clickhouse { url, query, .. } => {
@@ -246,6 +276,12 @@ mod tests {
         ] {
             assert!(p(&format!("positive_control: 1/0/1\nsinks: {sinks}")).is_err(), "accepted {sinks}");
         }
+        assert!(p("positive_control: 1/0/1\nwindow: {from_unix_s: 9, until_unix_s: 9}\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
+        assert!(p("positive_control: 1/0/1\nwindow: {from: 9}\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
+        assert!(p("positive_control: 1/0/1\nsinks: [{name: f, load_sink: '', source: {receiver_file: {path: x}}}]").is_err());
+        let w = p("positive_control: 1/0/1\nwindow: {from_unix_s: 9}\nsinks: [{name: f, load_sink: a, source: {receiver_file: {path: x}}}]").unwrap();
+        assert_eq!(w.window, Some(Window { from_unix_s: Some(9), until_unix_s: None }));
+        assert_eq!(w.sinks[0].load_sink.as_deref(), Some("a"));
         assert!(p("positive_control: 1/0/1\nledgers: []\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
         assert!(p("positive_control: 1/0/9-1\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
     }

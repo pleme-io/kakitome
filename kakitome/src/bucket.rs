@@ -5,18 +5,26 @@ use core::time::Duration;
 pub struct Pacer {
     interval: Duration,
     debt_cap: Duration,
+    burst: u32,
     next: Duration,
 }
 
 impl Pacer {
     #[must_use]
     pub fn new(rate_per_s: NonZeroU32, burst: u32) -> Self {
-        let interval = Duration::from_secs(1) / rate_per_s.get();
-        Self {
-            interval,
-            debt_cap: interval.saturating_mul(burst),
+        let mut p = Self {
+            interval: Duration::ZERO,
+            debt_cap: Duration::ZERO,
+            burst,
             next: Duration::ZERO,
-        }
+        };
+        p.set_rate(rate_per_s);
+        p
+    }
+
+    pub fn set_rate(&mut self, rate_per_s: NonZeroU32) {
+        self.interval = Duration::from_secs(1) / rate_per_s.get();
+        self.debt_cap = self.interval.saturating_mul(self.burst);
     }
 
     #[must_use]
@@ -67,6 +75,16 @@ mod tests {
         let late = Duration::from_secs(1);
         assert_eq!(p.wait(late), Duration::ZERO);
         assert_eq!(p.wait(late), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn set_rate_changes_the_spacing() {
+        let mut p = Pacer::new(nz(10), 0);
+        assert_eq!(p.wait(Duration::ZERO), Duration::ZERO);
+        p.set_rate(nz(100));
+        assert_eq!(p.interval(), Duration::from_millis(10));
+        assert_eq!(p.wait(Duration::from_millis(100)), Duration::ZERO);
+        assert_eq!(p.wait(Duration::from_millis(100)), Duration::from_millis(10));
     }
 
     #[test]

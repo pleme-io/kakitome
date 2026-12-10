@@ -12,7 +12,7 @@ use kakitome::{GapSpec, RecordKey};
 use kakitome_load::config::{HttpOutput, LoadConfig, Output, PlantedGap, Stop};
 use kakitome_receive::config::{Listen, ReceiveConfig};
 use kakitome_verify::VerifyError;
-use kakitome_verify::config::{ObjectFormat, SinkConfig, Source, VerifyConfig};
+use kakitome_verify::config::{ObjectFormat, SinkConfig, Source, VerifyConfig, Window};
 use tsunagu::ShutdownController;
 
 struct Run {
@@ -46,6 +46,8 @@ async fn load_through_receiver() -> Run {
         ledger: ledger.clone(),
         planted_gap: Some(PlantedGap { first: 100, last: 109 }),
         output: Output::Http(HttpOutput {
+            name: None,
+            batch: None,
             url: format!("http://{}/ingest", rx.http),
             body_template: kakitome::event::BodyTemplate::default(),
             headers: BTreeMap::new(),
@@ -74,6 +76,7 @@ fn verify_cfg(run: &Run, sinks: Vec<SinkConfig>) -> VerifyConfig {
 fn file_sink(name: &str, path: &Path) -> SinkConfig {
     SinkConfig {
         name: name.into(),
+        load_sink: None,
         source: Source::ReceiverFile { path: path.to_path_buf() },
     }
 }
@@ -117,6 +120,7 @@ async fn clean_run_proves_delivery_across_sink_kinds() {
             file_sink("receiver", &run.received),
             SinkConfig {
                 name: "lake".into(),
+                load_sink: None,
                 source: Source::ObjectStore {
                     url: format!("file://{}/lake/", run.dir.path().display()),
                     options: BTreeMap::new(),
@@ -298,6 +302,7 @@ async fn http_sinks_read_final_rows_only() {
         vec![
             SinkConfig {
                 name: "ch".into(),
+                load_sink: None,
                 source: Source::Clickhouse {
                     url: format!("http://{addr}/"),
                     query: "SELECT producer, incarnation, sequence FROM events;".into(),
@@ -307,6 +312,7 @@ async fn http_sinks_read_final_rows_only() {
             },
             SinkConfig {
                 name: "splunk".into(),
+                load_sink: None,
                 source: Source::Splunk {
                     url: format!("http://{addr}"),
                     search: "search index=load".into(),
@@ -343,4 +349,36 @@ fn gap_spec_matches_ensaio_grammar() {
     assert_eq!(g.to_string(), "1/0/42-42");
     let g: GapSpec = "1/0/100-109".parse().unwrap();
     assert_eq!(g.keys().count(), 10);
+}
+
+#[tokio::test]
+async fn a_window_judges_by_event_time_and_the_receiver_gives_lag_per_minute() {
+    let run = load_through_receiver().await;
+    let text = std::fs::read_to_string(&run.received).unwrap();
+    let behind: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let s = keys_in_text(l).keys[0].sequence;
+            s < 200 && s != 29
+        })
+        .collect();
+    let cut = run.dir.path().join("behind.jsonl");
+    std::fs::write(&cut, behind.join("\n")).unwrap();
+    let mut cfg = verify_cfg(&run, vec![file_sink("receiver", &run.received), file_sink("behind", &cut)]);
+    cfg.window = Some(Window::default());
+    let v = kakitome_verify::verify(&cfg).await.unwrap();
+    let full = &v.report.sinks[0];
+    assert!(full.window.unwrap().until_newest_delivered);
+    assert_eq!(full.report.missing, 0);
+    assert_eq!(full.minutes.iter().map(|m| m.received).sum::<u64>(), 290);
+    assert!(full.minutes.iter().all(|m| m.max_lag_s >= m.mean_lag_s && m.max_lag_s < 60.0), "{:?}", full.minutes);
+    let behind = &v.report.sinks[1];
+    assert!(behind.report.missing_keys.iter().any(|k| k.first <= 29 && 29 <= k.last));
+    assert!(behind.report.missing < 5, "{:?}", behind.report.missing_keys);
+    assert!(behind.window.unwrap().until_ns < full.window.unwrap().until_ns);
+
+    cfg.window = None;
+    let whole = kakitome_verify::verify(&cfg).await.unwrap();
+    assert!(whole.report.sinks[1].report.missing > 1);
+    assert!(whole.report.sinks[0].window.is_none());
 }

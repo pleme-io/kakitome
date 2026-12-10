@@ -1,18 +1,18 @@
 pub mod config;
 pub mod sources;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use kakitome::extract::Extracted;
-use kakitome::ledger::{Ledger, Outcome};
+use kakitome::ledger::{Ledger, LedgerEntry, Outcome};
 use kakitome::output::{AckedKey, EnsaioLedger, Observation, success_ppm};
-use kakitome::{GapSpec, KeyRecord, RecordKey};
+use kakitome::{GapSpec, KeyRecord, ReceivedKey, RecordKey};
 use serde::Serialize;
 use vendaval::SinkLoss;
 use vendaval::ledger::{AckLedger, Acks, Deliveries, SinkReport, positive_control};
 
-use crate::config::VerifyConfig;
+use crate::config::{VerifyConfig, Window};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
@@ -34,6 +34,10 @@ pub enum VerifyError {
         planted: u64,
         reported: u64,
     },
+    #[error("sink {sink}: load_sink `{load_sink}` has no entry in the ledgers")]
+    UnknownLoadSink { sink: String, load_sink: String },
+    #[error("a window needs an event time on every ledger entry; {0} has none (a ledger written before event times)")]
+    NoEventTime(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,8 +46,8 @@ pub struct Receipts {
     pub planted: Vec<RecordKey>,
 }
 
-pub fn read_receipts(cfg: &VerifyConfig) -> Result<Receipts, VerifyError> {
-    let mut r = Receipts::default();
+pub fn read_entries(cfg: &VerifyConfig) -> Result<Vec<LedgerEntry>, VerifyError> {
+    let mut out = Vec::new();
     for path in &cfg.ledgers {
         let l = Ledger::read(path)?;
         let shown = path.display().to_string();
@@ -58,11 +62,135 @@ pub fn read_receipts(cfg: &VerifyConfig) -> Result<Receipts, VerifyError> {
                 return Err(VerifyError::Torn(shown));
             }
         }
-        r.acked
-            .extend(l.with(Outcome::Acked).map(|e| (e.key(), e.stream_seq)));
-        r.planted.extend(l.with(Outcome::Planted).map(|e| e.key()));
+        out.extend(l.entries);
     }
-    Ok(r)
+    Ok(out)
+}
+
+#[must_use]
+pub fn receipts_for(entries: &[LedgerEntry], load_sink: Option<&str>) -> Receipts {
+    let mut r = Receipts::default();
+    let mut acked = HashSet::new();
+    let mut planted = HashSet::new();
+    for e in entries {
+        match e.outcome {
+            Outcome::Acked if load_sink.is_none_or(|s| e.sink.as_deref() == Some(s)) => {
+                if acked.insert(e.key()) {
+                    r.acked.push((e.key(), e.stream_seq));
+                }
+            }
+            Outcome::Planted if planted.insert(e.key()) => r.planted.push(e.key()),
+            _ => {}
+        }
+    }
+    r
+}
+
+pub fn read_receipts(cfg: &VerifyConfig) -> Result<Receipts, VerifyError> {
+    Ok(receipts_for(&read_entries(cfg)?, None))
+}
+
+#[must_use]
+pub fn event_times(entries: &[LedgerEntry]) -> HashMap<RecordKey, u64> {
+    let mut out = HashMap::with_capacity(entries.len());
+    for e in entries {
+        if let Some(t) = e.event_time_ns {
+            out.entry(e.key()).or_insert(t);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct JudgedWindow {
+    pub from_ns: u64,
+    pub until_ns: u64,
+    pub until_newest_delivered: bool,
+}
+
+pub fn windowed(
+    receipts: Receipts,
+    extracted: Extracted,
+    times: &HashMap<RecordKey, u64>,
+    window: Window,
+) -> Result<(Receipts, Extracted, JudgedWindow), VerifyError> {
+    let ns = |s: u64| s.saturating_mul(1_000_000_000);
+    if let Some(k) = receipts
+        .acked
+        .iter()
+        .map(|(k, _)| k)
+        .chain(&receipts.planted)
+        .find(|k| !times.contains_key(*k))
+    {
+        return Err(VerifyError::NoEventTime(kakitome::MsgId(*k).to_string()));
+    }
+    let acked: HashSet<RecordKey> = receipts.acked.iter().map(|(k, _)| *k).collect();
+    let from_ns = window.from_unix_s.map_or(0, ns);
+    let (until_ns, until_newest_delivered) = match window.until_unix_s {
+        Some(u) => (ns(u), false),
+        None => {
+            let newest = extracted
+                .keys
+                .iter()
+                .filter(|k| acked.contains(k))
+                .filter_map(|k| times.get(k))
+                .max()
+                .map_or(from_ns, |t| t.saturating_add(1));
+            (newest, true)
+        }
+    };
+    let inside = |k: &RecordKey| times.get(k).is_none_or(|t| (from_ns..until_ns).contains(t));
+    let judged = JudgedWindow {
+        from_ns,
+        until_ns,
+        until_newest_delivered,
+    };
+    let receipts = Receipts {
+        acked: receipts.acked.into_iter().filter(|(k, _)| inside(k)).collect(),
+        planted: receipts.planted.into_iter().filter(|k| inside(k)).collect(),
+    };
+    let extracted = Extracted {
+        keys: extracted.keys.into_iter().filter(|k| inside(k)).collect(),
+        rejected: extracted.rejected,
+    };
+    Ok((receipts, extracted, judged))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Minute {
+    pub minute_unix_s: u64,
+    pub received: u64,
+    pub mean_lag_s: f64,
+    pub max_lag_s: f64,
+}
+
+#[must_use]
+pub fn minutes(received: &[ReceivedKey], times: &HashMap<RecordKey, u64>) -> Vec<Minute> {
+    let mut seen = HashSet::new();
+    let mut buckets: BTreeMap<u64, (u64, f64, f64)> = BTreeMap::new();
+    for r in received {
+        let k = r.key();
+        let Some(et) = times.get(&k) else { continue };
+        if !seen.insert(k) {
+            continue;
+        }
+        let lag = (i128::from(r.received_at_ns) - i128::from(*et)) as f64 / 1e9;
+        let b = buckets
+            .entry(r.received_at_ns / 60_000_000_000 * 60)
+            .or_insert((0, 0.0, f64::NEG_INFINITY));
+        b.0 += 1;
+        b.1 += lag;
+        b.2 = b.2.max(lag);
+    }
+    buckets
+        .into_iter()
+        .map(|(minute_unix_s, (n, sum, max))| Minute {
+            minute_unix_s,
+            received: n,
+            mean_lag_s: sum / n as f64,
+            max_lag_s: max,
+        })
+        .collect()
 }
 
 fn ledger_of(keys: impl Iterator<Item = (RecordKey, Option<u64>)>) -> AckLedger {
@@ -76,6 +204,10 @@ pub struct SinkOutcome {
     #[serde(flatten)]
     pub report: SinkReport,
     pub rejected: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<JudgedWindow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub minutes: Vec<Minute>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +224,15 @@ pub struct Verdict {
     pub report: Report,
     pub observation: Observation,
     pub clean: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SinkInput {
+    pub name: String,
+    pub receipts: Receipts,
+    pub extracted: Extracted,
+    pub window: Option<JudgedWindow>,
+    pub minutes: Vec<Minute>,
 }
 
 fn planted_reported(r: &SinkReport, planted: &[RecordKey]) -> u64 {
@@ -112,18 +253,47 @@ pub fn judge(
     control: GapSpec,
     max_duplicates: u64,
 ) -> Result<Verdict, VerifyError> {
-    let real = ledger_of(receipts.acked.iter().copied());
-    let all = ledger_of(
-        receipts
-            .acked
-            .iter()
-            .copied()
-            .chain(receipts.planted.iter().map(|k| (*k, None))),
-    );
-    let planted_n = u64::try_from(receipts.planted.len()).unwrap_or(u64::MAX);
+    judge_each(
+        sinks
+            .into_iter()
+            .map(|(name, extracted)| SinkInput {
+                name,
+                receipts: receipts.clone(),
+                extracted,
+                window: None,
+                minutes: Vec::new(),
+            })
+            .collect(),
+        control,
+        max_duplicates,
+    )
+}
+
+fn union<T: Copy, K: Eq + core::hash::Hash>(
+    items: impl Iterator<Item = T>,
+    key: impl Fn(T) -> K,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.filter(|x| seen.insert(key(*x))).collect()
+}
+
+pub fn judge_each(sinks: Vec<SinkInput>, control: GapSpec, max_duplicates: u64) -> Result<Verdict, VerifyError> {
+    let acked_all = union(sinks.iter().flat_map(|s| s.receipts.acked.iter().copied()), |(k, _)| k);
+    let planted_all = union(sinks.iter().flat_map(|s| s.receipts.planted.iter().copied()), |k| k);
+    let planted_total = u64::try_from(planted_all.len()).unwrap_or(u64::MAX);
+    let acked = u64::try_from(acked_all.len()).unwrap_or(u64::MAX);
     let mut outcomes = Vec::with_capacity(sinks.len());
     let mut delivered = BTreeMap::new();
-    for (name, extracted) in sinks {
+    let mut success = Vec::with_capacity(sinks.len());
+    for s in sinks {
+        let SinkInput {
+            name,
+            receipts,
+            extracted,
+            window,
+            minutes,
+        } = s;
+        let real = ledger_of(receipts.acked.iter().copied());
         let deliveries: Deliveries = extracted.keys.iter().copied().collect();
         positive_control(&real, &name, &deliveries, control.stream, control.range).map_err(|e| {
             VerifyError::Control {
@@ -131,7 +301,15 @@ pub fn judge(
                 message: e.to_string(),
             }
         })?;
+        let planted_n = u64::try_from(receipts.planted.len()).unwrap_or(u64::MAX);
         if planted_n > 0 {
+            let all = ledger_of(
+                receipts
+                    .acked
+                    .iter()
+                    .copied()
+                    .chain(receipts.planted.iter().map(|k| (*k, None))),
+            );
             let reported = planted_reported(&all.check(name.clone(), deliveries.clone()), &receipts.planted);
             if reported != planted_n {
                 return Err(VerifyError::PlantedNotReported {
@@ -142,22 +320,20 @@ pub fn judge(
             }
         }
         let report = real.check(name.clone(), deliveries);
+        success.push(success_ppm(real.distinct(), report.missing));
         delivered.insert(name, extracted.keys.iter().copied().map(KeyRecord::from).collect::<Vec<_>>());
         outcomes.push(SinkOutcome {
             report,
             rejected: extracted.rejected,
+            window,
+            minutes,
         });
     }
-    let acked = real.records();
     let clean = outcomes
         .iter()
         .all(|o| o.report.missing == 0 && o.report.duplicates <= max_duplicates);
     let observation = Observation {
-        success_ppm: outcomes
-            .iter()
-            .map(|o| success_ppm(real.distinct(), o.report.missing))
-            .min()
-            .unwrap_or(1_000_000),
+        success_ppm: success.into_iter().min().unwrap_or(1_000_000),
         worst_recovery_s: 0,
         bands_held: true,
         data_lost: outcomes.iter().any(|o| o.report.missing > 0),
@@ -169,15 +345,14 @@ pub fn judge(
         sinks: outcomes.iter().map(|o| o.report.loss()).collect::<Vec<SinkLoss>>(),
         detail: Some(serde_json::json!({
             "acked": acked,
-            "planted": planted_n,
+            "planted": planted_total,
             "positive_control": control.to_string(),
             "delivered": outcomes.iter().map(|o| (o.report.sink.clone(), o.report.delivered)).collect::<BTreeMap<_, _>>(),
             "rejected": outcomes.iter().map(|o| (o.report.sink.clone(), o.rejected)).collect::<BTreeMap<_, _>>(),
         })),
     };
     let ensaio = EnsaioLedger {
-        acked: receipts
-            .acked
+        acked: acked_all
             .iter()
             .map(|(k, s)| AckedKey {
                 producer: k.producer,
@@ -185,7 +360,7 @@ pub fn judge(
                 sequence: k.sequence,
                 stream_seq: *s,
             })
-            .chain(receipts.planted.iter().map(|k| AckedKey {
+            .chain(planted_all.iter().map(|k| AckedKey {
                 producer: k.producer,
                 incarnation: k.incarnation,
                 sequence: k.sequence,
@@ -198,7 +373,7 @@ pub fn judge(
         ensaio,
         report: Report {
             acked,
-            planted: planted_n,
+            planted: planted_total,
             positive_control: control.to_string(),
             sinks: outcomes,
         },
@@ -211,13 +386,38 @@ pub async fn verify(cfg: &VerifyConfig) -> Result<Verdict, VerifyError> {
     let control = cfg
         .positive_control
         .ok_or_else(|| kakitome::Error::ConfigInvalid("positive_control is required".into()))?;
-    let receipts = read_receipts(cfg)?;
+    let entries = read_entries(cfg)?;
+    let times = event_times(&entries);
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let mut sinks = Vec::with_capacity(cfg.sinks.len());
     for s in &cfg.sinks {
-        sinks.push((s.name.clone(), sources::fetch(&s.name, &s.source, timeout).await?));
+        if let Some(ls) = &s.load_sink {
+            if !entries.iter().any(|e| e.sink.as_ref() == Some(ls)) {
+                return Err(VerifyError::UnknownLoadSink {
+                    sink: s.name.clone(),
+                    load_sink: ls.clone(),
+                });
+            }
+        }
+        let fetched = sources::fetch(&s.name, &s.source, timeout).await?;
+        let receipts = receipts_for(&entries, s.load_sink.as_deref());
+        let minutes = minutes(&fetched.received, &times);
+        let (receipts, extracted, window) = match cfg.window {
+            Some(w) => {
+                let (r, e, j) = windowed(receipts, fetched.extracted, &times, w)?;
+                (r, e, Some(j))
+            }
+            None => (receipts, fetched.extracted, None),
+        };
+        sinks.push(SinkInput {
+            name: s.name.clone(),
+            receipts,
+            extracted,
+            window,
+            minutes,
+        });
     }
-    judge(&receipts, sinks, control, cfg.max_duplicates)
+    judge_each(sinks, control, cfg.max_duplicates)
 }
 
 #[cfg(test)]
@@ -318,5 +518,100 @@ mod tests {
         .unwrap();
         assert_eq!(v.observation.success_ppm, 900_000);
         assert_eq!(v.ensaio.sinks.len(), 2);
+    }
+
+    fn times(n: u64) -> HashMap<RecordKey, u64> {
+        (0..n).map(|s| (RecordKey::new(1, 0, s), 1_000_000_000_000 + s * 1_000_000_000)).collect()
+    }
+
+    fn judged(r: Receipts, s: Extracted, w: Window, t: &HashMap<RecordKey, u64>) -> Result<Verdict, VerifyError> {
+        let (receipts, extracted, window) = windowed(r, s, t, w)?;
+        judge_each(
+            vec![SinkInput { name: "rx".into(), receipts, extracted, window: Some(window), minutes: Vec::new() }],
+            gap("1/0/10-19"),
+            0,
+        )
+    }
+
+    #[test]
+    fn a_window_without_an_upper_bound_judges_only_up_to_the_newest_delivered() {
+        let r = receipts(100, 1..=0);
+        let t = times(100);
+        let open = Window { from_unix_s: None, until_unix_s: None };
+        let v = judged(r.clone(), sink(0..60), open, &t).unwrap();
+        assert!(v.clean, "{:?}", v.report.sinks[0].report.missing_keys);
+        assert_eq!(v.report.acked, 60);
+        let w = v.report.sinks[0].window.unwrap();
+        assert!(w.until_newest_delivered);
+        assert_eq!(w.until_ns, t[&RecordKey::new(1, 0, 59)] + 1);
+        let holed = judged(r, sink((0..60).filter(|s| *s != 30)), open, &t).unwrap();
+        assert_eq!(holed.report.sinks[0].report.missing, 1);
+    }
+
+    #[test]
+    fn window_bounds_judge_only_events_inside_them() {
+        let r = receipts(100, 1..=0);
+        let t = times(100);
+        let w = Window { from_unix_s: Some(1_005), until_unix_s: Some(1_050) };
+        let delivered = (0..100).filter(|s| *s >= 3 && *s != 70);
+        let v = judged(r, sink(delivered), w, &t).unwrap();
+        assert!(v.clean);
+        assert_eq!(v.report.acked, 45);
+        assert_eq!(v.report.sinks[0].report.unexpected, 0);
+        assert!(!v.report.sinks[0].window.unwrap().until_newest_delivered);
+    }
+
+    #[test]
+    fn a_window_refuses_entries_without_event_time() {
+        let r = receipts(10, 1..=0);
+        let mut t = times(10);
+        t.remove(&RecordKey::new(1, 0, 4));
+        let e = windowed(r, sink(0..10), &t, Window::default()).unwrap_err();
+        assert!(matches!(e, VerifyError::NoEventTime(_)), "{e}");
+    }
+
+    #[test]
+    fn the_positive_control_still_binds_inside_a_window() {
+        let r = receipts(100, 1..=0);
+        let open = Window { from_unix_s: None, until_unix_s: None };
+        let e = judged(r, sink(0..8), open, &times(100)).unwrap_err();
+        assert!(matches!(e, VerifyError::Control { .. }), "{e}");
+    }
+
+    #[test]
+    fn minutes_count_and_lag_by_receive_minute() {
+        let t: HashMap<RecordKey, u64> = (0..4).map(|s| (RecordKey::new(1, 0, s), 120_000_000_000)).collect();
+        let rx = |s: u64, at_s: u64| ReceivedKey::new(RecordKey::new(1, 0, s), at_s * 1_000_000_000);
+        let m = minutes(&[rx(0, 121), rx(1, 125), rx(1, 170), rx(2, 190), rx(9, 191)], &t);
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].minute_unix_s, m[0].received), (120, 2));
+        assert!((m[0].mean_lag_s - 3.0).abs() < 1e-9 && (m[0].max_lag_s - 5.0).abs() < 1e-9, "{m:?}");
+        assert_eq!((m[1].minute_unix_s, m[1].received), (180, 1));
+        assert!((m[1].max_lag_s - 70.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn receipts_follow_the_load_sink() {
+        let entry = |seq: u64, sink: &str, outcome: Outcome| LedgerEntry {
+            producer: 1,
+            incarnation: 0,
+            sequence: seq,
+            outcome,
+            published_at: String::new(),
+            acked_at: None,
+            stream_seq: None,
+            error: None,
+            event_time_ns: Some(seq),
+            sink: Some(sink.into()),
+        };
+        let entries = vec![
+            entry(0, "a", Outcome::Acked),
+            entry(0, "b", Outcome::Acked),
+            entry(1, "a", Outcome::Acked),
+            entry(1, "b", Outcome::Unacked),
+        ];
+        assert_eq!(receipts_for(&entries, Some("b")).acked.len(), 1);
+        assert_eq!(receipts_for(&entries, Some("a")).acked.len(), 2);
+        assert_eq!(receipts_for(&entries, None).acked.len(), 2);
     }
 }
