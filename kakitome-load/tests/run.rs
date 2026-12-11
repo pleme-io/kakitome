@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use kakitome::extract::keys_in_text;
 use kakitome::ledger::{Ledger, LedgerWriter, Outcome};
-use kakitome_load::config::{Backfill, Batch, BatchFormat, HttpOutput, LoadConfig, Output, PlantedGap, Stop};
+use kakitome_load::config::{Backfill, Batch, BatchFormat, HttpOutput, Incarnation, LoadConfig, Output, PlantedGap, Stop};
 use kakitome_load::run::{StoppedBy, run};
 use kakitome_load::shape::{RateCurve, Shape};
 use kakitome_load::transport::{Fanout, Http, Lines};
@@ -25,6 +25,7 @@ fn base(ledger: &std::path::Path) -> LoadConfig {
         payload_bytes: 128,
         max_in_flight: 8,
         ledger: ledger.to_path_buf(),
+        incarnation: Incarnation::Next,
         ..LoadConfig::default()
     }
 }

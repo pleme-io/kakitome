@@ -71,6 +71,7 @@ pub struct Nats {
     subject: String,
     max_attempts: u32,
     event_id_header: Option<String>,
+    source: Option<(String, &'static str)>,
 }
 
 impl Nats {
@@ -106,6 +107,7 @@ impl Nats {
             subject: settings.subject_for(&cfg.subject, producer),
             max_attempts: cfg.max_attempts,
             event_id_header: cfg.event_id_header.clone(),
+            source: None,
         })
     }
 }
@@ -117,6 +119,12 @@ fn entropy() -> u64 {
 }
 
 impl Nats {
+    #[must_use]
+    pub fn declaring(mut self, cfg: &NatsOutput, incarnation: crate::config::Incarnation) -> Self {
+        self.source = cfg.event_id_source_header.clone().map(|h| (h, incarnation.source()));
+        self
+    }
+
     #[must_use]
     pub fn subject(&self) -> &str {
         &self.subject
@@ -147,6 +155,9 @@ impl Nats {
         headers.insert("Nats-Msg-Id", id.as_str());
         if let Some(h) = &self.event_id_header {
             headers.insert(h.as_str(), id.as_str());
+        }
+        if let Some((h, source)) = &self.source {
+            headers.insert(h.as_str(), *source);
         }
         let mut last = String::new();
         for _ in 0..self.max_attempts {

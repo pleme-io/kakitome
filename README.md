@@ -79,7 +79,7 @@ files: [`examples/`](examples/).
 | Field | Default | Meaning |
 |---|---|---|
 | `producer` | `0` | producer id |
-| `incarnation` | `next` | `next` = one above the ledger's highest for this producer (a new ledger file starts again at 0 and reuses ids); `clock` = start time in ns, new on every start whatever the ledger; `{fixed: N}` refuses an N the ledger already holds |
+| `incarnation` | `clock` | `clock` = start time in ns, new on every start whatever the ledger, declared `Event-Id-Source: process` (the only source a sink keyed on the event id accepts); `next` = one above the ledger's highest for this producer (a new ledger file starts again at 0 and reuses ids); declared `ledger`; `{fixed: N}`, declared `fixed`, refuses an N the ledger already holds |
 | `start_sequence` | `0` | first sequence |
 | `rate_per_s`, `burst` | `100`, `10` | leaky bucket: steady rate, catch-up allowance |
 | `stop` | `{count: 1000}` | or `{duration_s: N}`; SIGTERM drains and seals |

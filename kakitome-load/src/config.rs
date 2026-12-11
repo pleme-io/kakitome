@@ -18,6 +18,17 @@ pub enum Incarnation {
     Clock,
 }
 
+impl Incarnation {
+    #[must_use]
+    pub const fn source(self) -> &'static str {
+        match self {
+            Self::Clock => "process",
+            Self::Next => "ledger",
+            Self::Fixed(_) => "fixed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stop {
@@ -56,6 +67,8 @@ pub struct NatsOutput {
     pub password_file: Option<PathBuf>,
     #[serde(default = "defaults::event_id_header")]
     pub event_id_header: Option<String>,
+    #[serde(default = "defaults::event_id_source_header")]
+    pub event_id_source_header: Option<String>,
 }
 
 impl NatsOutput {
@@ -261,6 +274,9 @@ mod defaults {
     pub fn event_id_header() -> Option<String> {
         Some("Event-Id".into())
     }
+    pub fn event_id_source_header() -> Option<String> {
+        Some("Event-Id-Source".into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,7 +309,7 @@ impl shikumi::TieredConfig for LoadConfig {
     fn bare() -> Self {
         Self {
             producer: 0,
-            incarnation: Incarnation::Next,
+            incarnation: Incarnation::Clock,
             start_sequence: 0,
             rate_per_s: 1,
             burst: 0,
@@ -432,12 +448,12 @@ impl Validate for LoadConfig {
                     return bad("output.nats max_attempts and ack_timeout_ms must be at least 1");
                 }
                 n.auth().check("output.nats")?;
-                if n
-                    .event_id_header
-                    .as_deref()
-                    .is_some_and(|h| h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                if [n.event_id_header.as_deref(), n.event_id_source_header.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|h| h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
                 {
-                    return bad("output.nats.event_id_header must be a header name [A-Za-z0-9_-]+, or null for none");
+                    return bad("output.nats event_id_header and event_id_source_header must be header names [A-Za-z0-9_-]+, or null for none");
                 }
             }
             Output::Http(h) => self.validate_http(h)?,
@@ -653,6 +669,8 @@ output:
         assert!(c.resolve_incarnation(Some(&ledger_with(2, u64::MAX))).is_ok());
         let next = p("producer: 1\nincarnation: next").unwrap();
         assert_eq!(next.resolve_incarnation(None).unwrap(), 0, "a fresh ledger restarts next at 0: the P6 reuse");
+        assert_eq!(p("producer: 1").unwrap().incarnation, Incarnation::Clock, "the default never reuses an id");
+        assert_eq!((Incarnation::Clock.source(), Incarnation::Next.source(), Incarnation::Fixed(1).source()), ("process", "ledger", "fixed"));
     }
 
     #[test]

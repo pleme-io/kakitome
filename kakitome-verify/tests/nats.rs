@@ -79,6 +79,7 @@ fn load_cfg(url: &str, ledger: &Path, incarnation: Incarnation, planted: Option<
             user_file: None,
             password_file: None,
             event_id_header: Some("Event-Id".into()),
+            event_id_source_header: Some("Event-Id-Source".into()),
         }),
         ..LoadConfig::default()
     }
@@ -163,6 +164,7 @@ async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
     let id = first_msg.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_owned());
     assert!(id.is_some());
     assert_eq!(first_msg.headers.get("Event-Id").map(|v| v.as_str().to_owned()), id, "the load sends the event id header");
+    assert_eq!(first_msg.headers.get("Event-Id-Source").map(|v| v.as_str().to_owned()).as_deref(), Some("ledger"), "incarnation next declares a repeatable source");
 
     let victim = acked.iter().find(|e| e.incarnation == 1 && e.sequence == 321).unwrap();
     assert!(stream.delete_message(victim.stream_seq.unwrap()).await.unwrap());

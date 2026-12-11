@@ -1,5 +1,5 @@
 producer: 1
-incarnation: next
+incarnation: clock
 rate_per_s: 500
 burst: 50
 stop:

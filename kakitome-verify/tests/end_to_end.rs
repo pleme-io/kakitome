@@ -44,6 +44,7 @@ async fn load_through_receiver() -> Run {
         max_in_flight: 16,
         payload_bytes: 200,
         ledger: ledger.clone(),
+        incarnation: kakitome_load::config::Incarnation::Next,
         planted_gap: Some(PlantedGap { first: 100, last: 109 }),
         output: Output::Http(HttpOutput {
             name: None,
