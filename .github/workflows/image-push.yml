@@ -1,0 +1,42 @@
+name: image-push
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  load:
+    uses: pleme-io/flows/.github/workflows/image-push.yml@main
+    with:
+      imageAttr: kakitome-load-dockerImage-amd64
+      imageName: pleme-io/kakitome-load
+      tag: amd64
+      autobumpArch: amd64
+      additionalTags: '0.1.0 amd64-latest'
+    secrets: inherit
+
+  receive:
+    uses: pleme-io/flows/.github/workflows/image-push.yml@main
+    with:
+      imageAttr: kakitome-receive-dockerImage-amd64
+      imageName: pleme-io/kakitome-receive
+      tag: amd64
+      autobumpArch: amd64
+      additionalTags: '0.1.0 amd64-latest'
+    secrets: inherit
+
+  verify:
+    uses: pleme-io/flows/.github/workflows/image-push.yml@main
+    with:
+      imageAttr: kakitome-verify-dockerImage-amd64
+      imageName: pleme-io/kakitome-verify
+      tag: amd64
+      autobumpArch: amd64
+      additionalTags: '0.1.0 amd64-latest'
+    secrets: inherit
