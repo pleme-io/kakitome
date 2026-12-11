@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use kakitome::output::ObservationLine;
 use kakitome_verify::config::VerifyConfig;
 
@@ -17,14 +17,42 @@ enum Emit {
 #[derive(Parser)]
 #[command(name = "kakitome-verify", version, about = "Prove count-in == count-out per sink")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, env = "KAKITOME_VERIFY_CONFIG")]
-    config: PathBuf,
+    config: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "ensaio")]
     emit: Emit,
     #[arg(long)]
     standby: bool,
     #[arg(long, default_value_t = 3600)]
     standby_for_s: u64,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Drift {
+        #[arg(long, env = "KAKITOME_DRIFT_CONFIG")]
+        config: PathBuf,
+    },
+}
+
+async fn drift(path: &std::path::Path) -> ExitCode {
+    let cfg: kakitome_verify::drift::DriftConfig = match kakitome::config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "config refused");
+            return ExitCode::from(2);
+        }
+    };
+    let report = kakitome_verify::drift::run(&cfg).await;
+    let Ok(text) = serde_json::to_string(&report) else {
+        return ExitCode::from(2);
+    };
+    if !print(&text) {
+        return ExitCode::from(2);
+    }
+    ExitCode::from(report.outcome.exit_code())
 }
 
 fn print(s: &str) -> bool {
@@ -62,7 +90,14 @@ async fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let cfg: VerifyConfig = match kakitome::config::load(&cli.config) {
+    if let Some(Command::Drift { config }) = &cli.command {
+        return drift(config).await;
+    }
+    let Some(path) = &cli.config else {
+        tracing::error!("--config (or KAKITOME_VERIFY_CONFIG) is required");
+        return ExitCode::from(2);
+    };
+    let cfg: VerifyConfig = match kakitome::config::load(path) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "config refused");

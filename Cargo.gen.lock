@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "acb8fdc4d7bdeadf0591a4bd51b19e82ceee6e967c9a4e9af35958761a66c4cd",
+  "cargo_lock_sha256": "b4b5c9e8c2cfb700704f5935384c7f894a79736e17ce522d7697d0ed5cdc56f5",
   "manifest_sha256": {
     "Cargo.toml": "9630bc4ff3689f8baad2c7f973e57306ca1c0f4e603a44a1d3d1c98973b82a35",
     "kakitome-load/Cargo.toml": "0060f71d5d6373a481680ff57d4c02cd00ca52f5d0e78d9c09a3786cfb01dca0",
     "kakitome-receive/Cargo.toml": "0f1fca94cb63f570eae8d26d5e569ba0ac70577951ba2e3285b21298a4a4a9d5",
-    "kakitome-verify/Cargo.toml": "08109aa1e071f2ca73fe10bbdaf4c61a10b5728acc35c3e4019efbcba32d2f7a",
+    "kakitome-verify/Cargo.toml": "54ecada0f287cdcb88b2ad640f3fbcedf71e5af05cb46fcd9e69d0d07fa8cece",
     "kakitome/Cargo.toml": "15ee1dbc350bfe5e3efc11815ad136c616c68ba0daf543ce4c69562d1ee58f24"
   },
   "target_resolves": {
@@ -4220,6 +4220,16 @@
               "azure",
               "gcp"
             ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "prometheus_client",
+            "package_key": "prometheus-client-0.26.0",
+            "kind": "normal",
+            "features": [],
             "uses_default_features": true,
             "optional": false,
             "target": null,

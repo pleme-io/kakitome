@@ -1244,6 +1244,7 @@ dependencies = [
  "kakitome-load",
  "kakitome-receive",
  "object_store",
+ "prometheus-client",
  "reqwest",
  "serde",
  "serde_json",
