@@ -10,7 +10,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::LoadError;
-use crate::config::{BatchFormat, HttpOutput, NatsOutput};
+use crate::config::{BatchFormat, HttpOutput, NatsClient, NatsOutput};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivery {
@@ -73,8 +73,14 @@ pub struct Nats {
 }
 
 impl Nats {
-    pub async fn connect(cfg: &NatsOutput) -> Result<Self, LoadError> {
-        let mut opts = async_nats::ConnectOptions::new();
+    pub async fn connect(cfg: &NatsOutput, settings: &NatsClient, producer: u64) -> Result<Self, LoadError> {
+        let delays = *settings;
+        let mut opts = async_nats::ConnectOptions::new()
+            .ping_interval(settings.ping_interval())
+            .connection_timeout(Duration::from_millis(settings.connect_timeout_ms))
+            .client_capacity(settings.reconnect_buffer)
+            .max_reconnects(None)
+            .reconnect_delay_callback(move |attempt| delays.reconnect_delay(attempt, entropy()));
         if let Some(creds) = &cfg.creds_file {
             opts = opts
                 .credentials_file(creds)
@@ -89,9 +95,22 @@ impl Nats {
         js.set_timeout(Duration::from_millis(cfg.ack_timeout_ms));
         Ok(Self {
             js,
-            subject: cfg.subject.clone(),
+            subject: settings.subject_for(&cfg.subject, producer),
             max_attempts: cfg.max_attempts,
         })
+    }
+}
+
+fn entropy() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()))
+}
+
+impl Nats {
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
     }
 }
 

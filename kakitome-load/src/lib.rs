@@ -35,7 +35,7 @@ pub async fn execute(cfg: &LoadConfig, shutdown: &ShutdownController) -> Result<
     let mut ledger = LedgerWriter::open(&cfg.ledger)?;
     let summary = match &cfg.output {
         Output::Nats(n) => {
-            let t = transport::Nats::connect(n).await?;
+            let t = transport::Nats::connect(n, &cfg.nats_client, cfg.producer).await?;
             run::run(cfg, incarnation, &t, &mut ledger, shutdown.token()).await?
         }
         Output::Http(h) => {

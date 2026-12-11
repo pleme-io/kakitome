@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use kakitome::config::Validate;
 use kakitome::event::BodyTemplate;
@@ -48,6 +49,110 @@ pub struct NatsOutput {
     pub max_attempts: u32,
     #[serde(default)]
     pub creds_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NatsClient {
+    pub ping_interval_ms: u64,
+    pub max_pings_out: u32,
+    pub reconnect_wait_ms: u64,
+    pub reconnect_jitter_ms: u64,
+    pub reconnect_buffer: usize,
+    pub connect_timeout_ms: u64,
+    pub shards: Option<u32>,
+}
+
+pub const ASYNC_NATS_MAX_PINGS_OUT: u32 = 2;
+pub const SHARD_PLACEHOLDER: &str = "{shard}";
+
+impl Default for NatsClient {
+    fn default() -> Self {
+        Self {
+            ping_interval_ms: 5_000,
+            max_pings_out: ASYNC_NATS_MAX_PINGS_OUT,
+            reconnect_wait_ms: 500,
+            reconnect_jitter_ms: 500,
+            reconnect_buffer: 65_536,
+            connect_timeout_ms: 2_000,
+            shards: None,
+        }
+    }
+}
+
+impl NatsClient {
+    #[must_use]
+    pub const fn ping_interval(&self) -> Duration {
+        Duration::from_millis(self.ping_interval_ms)
+    }
+
+    #[must_use]
+    pub fn detect_within(&self) -> Duration {
+        Duration::from_millis(
+            self.ping_interval_ms
+                .saturating_mul(u64::from(self.max_pings_out) + 1),
+        )
+    }
+
+    #[must_use]
+    pub fn reconnect_delay(&self, attempt: usize, entropy: u64) -> Duration {
+        if attempt == 0 {
+            return Duration::ZERO;
+        }
+        let jitter = if self.reconnect_jitter_ms == 0 {
+            0
+        } else {
+            entropy % (self.reconnect_jitter_ms + 1)
+        };
+        Duration::from_millis(self.reconnect_wait_ms.saturating_add(jitter))
+    }
+
+    #[must_use]
+    pub fn shard_of(&self, producer: u64) -> Option<u32> {
+        let n = self.shards?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in producer.to_string().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        u32::try_from(h % u64::from(n)).ok()
+    }
+
+    #[must_use]
+    pub fn subject_for(&self, subject: &str, producer: u64) -> String {
+        match self.shard_of(producer) {
+            Some(k) => subject.replace(SHARD_PLACEHOLDER, &k.to_string()),
+            None => subject.to_owned(),
+        }
+    }
+
+    fn validate(&self, subject: Option<&str>) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::ConfigInvalid(m));
+        if self.ping_interval_ms == 0
+            || self.reconnect_wait_ms == 0
+            || self.connect_timeout_ms == 0
+            || self.reconnect_buffer == 0
+        {
+            return bad("nats_client ping_interval_ms, reconnect_wait_ms, connect_timeout_ms and reconnect_buffer must be at least 1".into());
+        }
+        if self.max_pings_out != ASYNC_NATS_MAX_PINGS_OUT {
+            return bad(format!(
+                "nats_client.max_pings_out {} is refused: async-nats fixes outstanding pings at {ASYNC_NATS_MAX_PINGS_OUT}",
+                self.max_pings_out
+            ));
+        }
+        let placeholder = subject.is_some_and(|s| s.contains(SHARD_PLACEHOLDER));
+        match (self.shards, placeholder) {
+            (Some(0), _) => bad("nats_client.shards must be at least 1".into()),
+            (Some(_), false) => bad(format!(
+                "nats_client.shards needs output.nats.subject to carry {SHARD_PLACEHOLDER}"
+            )),
+            (None, true) => bad(format!(
+                "output.nats.subject carries {SHARD_PLACEHOLDER} but nats_client.shards is not set"
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -154,6 +259,7 @@ pub struct LoadConfig {
     pub linger_s: u64,
     pub shape: Option<Shape>,
     pub backfill: Option<Backfill>,
+    pub nats_client: NatsClient,
 }
 
 impl Default for LoadConfig {
@@ -179,6 +285,7 @@ impl shikumi::TieredConfig for LoadConfig {
             linger_s: 0,
             shape: None,
             backfill: None,
+            nats_client: NatsClient::default(),
         }
     }
 
@@ -290,6 +397,11 @@ impl Validate for LoadConfig {
                 }
             }
         }
+        let nats_subject = match &self.output {
+            Output::Nats(n) => Some(n.subject.as_str()),
+            _ => None,
+        };
+        self.nats_client.validate(nats_subject)?;
         match &self.output {
             Output::Nats(n) => {
                 if n.subject.is_empty() || n.url.is_empty() {
