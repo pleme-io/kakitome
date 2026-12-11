@@ -32,17 +32,26 @@ fn nats_server_binary() -> Option<PathBuf> {
 }
 
 async fn start(bin: &Path, store: &Path) -> Server {
+    start_with(bin, store, &[], None).await
+}
+
+async fn start_with(bin: &Path, store: &Path, extra: &[&str], login: Option<(&str, &str)>) -> Server {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = Command::new(bin)
         .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
         .arg(store)
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let url = format!("nats://127.0.0.1:{port}");
     for _ in 0..100 {
-        if async_nats::connect(url.as_str()).await.is_ok() {
+        let opts = match login {
+            Some((u, p)) => async_nats::ConnectOptions::new().user_and_password(u.into(), p.into()),
+            None => async_nats::ConnectOptions::new(),
+        };
+        if opts.connect(url.as_str()).await.is_ok() {
             return Server { child, url };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -67,6 +76,8 @@ fn load_cfg(url: &str, ledger: &Path, incarnation: Incarnation, planted: Option<
             ack_timeout_ms: 5_000,
             max_attempts: 3,
             creds_file: None,
+            user_file: None,
+            password_file: None,
         }),
         ..LoadConfig::default()
     }
@@ -134,6 +145,8 @@ async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
                 first_seq: None,
                 last_seq: None,
                 creds_file: None,
+                user_file: None,
+                password_file: None,
             },
         }],
         timeout_ms: 5_000,
@@ -184,4 +197,67 @@ async fn republish_with_the_same_msg_id_is_deduplicated() {
     kakitome_load::execute(&cfg, &ctl).await.unwrap();
     let mut s = js.get_stream("DEDUP").await.unwrap();
     assert_eq!(s.info().await.unwrap().state.messages, 50);
+}
+
+#[tokio::test]
+async fn load_and_verify_log_in_with_user_and_password_files() {
+    let Some(bin) = nats_server_binary() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let token = format!("t{}", std::process::id());
+    let server = start_with(&bin, &dir.path().join("js"), &["--user", "spine", "--pass", &token], Some(("spine", &token))).await;
+    let client = async_nats::ConnectOptions::new()
+        .user_and_password("spine".into(), token.clone())
+        .connect(server.url.as_str())
+        .await
+        .unwrap();
+    async_nats::jetstream::new(client)
+        .create_stream(async_nats::jetstream::stream::Config {
+            name: "LOAD".into(),
+            subjects: vec!["load.>".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let user = dir.path().join("user");
+    let pw_path = dir.path().join("pw");
+    std::fs::write(&user, "spine\n").unwrap();
+    std::fs::write(&pw_path, format!("{token}\n")).unwrap();
+    let ctl = ShutdownController::manual();
+
+    let anonymous = load_cfg(&server.url, &dir.path().join("anon.jsonl"), Incarnation::Next, None);
+    assert!(kakitome_load::execute(&anonymous, &ctl).await.is_err());
+
+    let ledger = dir.path().join("ledger.jsonl");
+    let mut cfg = load_cfg(&server.url, &ledger, Incarnation::Next, None);
+    let Output::Nats(n) = &mut cfg.output else { unreachable!() };
+    n.user_file = Some(user.clone());
+    n.password_file = Some(pw_path.clone());
+    let run = kakitome_load::execute(&cfg, &ctl).await.unwrap();
+    assert_eq!(run.ledger.acked, 500);
+
+    let verify = |user_file: Option<PathBuf>, password_file: Option<PathBuf>| VerifyConfig {
+        ledgers: vec![ledger.clone()],
+        positive_control: Some("4/0/100-199".parse().unwrap()),
+        sinks: vec![SinkConfig {
+            name: "stream".into(),
+            load_sink: None,
+            source: Source::Jetstream {
+                url: server.url.clone(),
+                stream: "LOAD".into(),
+                first_seq: None,
+                last_seq: None,
+                creds_file: None,
+                user_file,
+                password_file,
+            },
+        }],
+        timeout_ms: 5_000,
+        ..VerifyConfig::default()
+    };
+    let v = kakitome_verify::verify(&verify(Some(user), Some(pw_path))).await.unwrap();
+    assert!(v.clean, "{:?}", v.report);
+    assert_eq!(v.report.sinks[0].report.delivered, 500);
+    assert!(kakitome_verify::verify(&verify(None, None)).await.map_or(true, |v| !v.clean));
 }

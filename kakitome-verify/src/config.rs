@@ -47,6 +47,10 @@ pub enum Source {
         last_seq: Option<u64>,
         #[serde(default)]
         creds_file: Option<PathBuf>,
+        #[serde(default)]
+        user_file: Option<PathBuf>,
+        #[serde(default)]
+        password_file: Option<PathBuf>,
     },
     Splunk {
         url: String,
@@ -204,11 +208,20 @@ impl Validate for VerifyConfig {
                     stream,
                     first_seq,
                     last_seq,
+                    creds_file,
+                    user_file,
+                    password_file,
                     ..
                 } => {
                     if stream.is_empty() {
                         return bad(format!("sink {}: stream is empty", s.name));
                     }
+                    kakitome::config::NatsAuth {
+                        creds_file: creds_file.as_deref(),
+                        user_file: user_file.as_deref(),
+                        password_file: password_file.as_deref(),
+                    }
+                    .check(&format!("sink {}", s.name))?;
                     if let (Some(a), Some(b)) = (first_seq, last_seq) {
                         if a > b {
                             return bad(format!("sink {}: first_seq exceeds last_seq", s.name));

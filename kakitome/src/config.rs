@@ -47,6 +47,36 @@ pub fn read_secret(path: &Path) -> Result<String, Error> {
         })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NatsAuth<'a> {
+    pub creds_file: Option<&'a Path>,
+    pub user_file: Option<&'a Path>,
+    pub password_file: Option<&'a Path>,
+}
+
+impl NatsAuth<'_> {
+    pub fn check(&self, at: &str) -> Result<(), Error> {
+        if self.user_file.is_some() != self.password_file.is_some() {
+            return Err(Error::ConfigInvalid(format!(
+                "{at}: user_file and password_file go together"
+            )));
+        }
+        if self.creds_file.is_some() && self.user_file.is_some() {
+            return Err(Error::ConfigInvalid(format!(
+                "{at}: creds_file excludes user_file and password_file"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn user_and_password(&self) -> Result<Option<(String, String)>, Error> {
+        match (self.user_file, self.password_file) {
+            (Some(u), Some(p)) => Ok(Some((read_secret(u)?, read_secret(p)?))),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +142,22 @@ mod tests {
         std::fs::write(&p, " tok en \n").unwrap();
         assert_eq!(read_secret(&p).unwrap(), " tok en ");
         assert!(read_secret(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn nats_auth_reads_user_and_password_and_refuses_half_or_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = dir.path().join("u");
+        let pw = dir.path().join("p");
+        std::fs::write(&u, "producer\n").unwrap();
+        std::fs::write(&pw, "word\n").unwrap();
+        let both = NatsAuth { creds_file: None, user_file: Some(&u), password_file: Some(&pw) };
+        assert!(both.check("x").is_ok());
+        assert_eq!(both.user_and_password().unwrap(), Some(("producer".into(), "word".into())));
+        assert_eq!(NatsAuth::default().user_and_password().unwrap(), None);
+        let half = NatsAuth { creds_file: None, user_file: Some(&u), password_file: None };
+        assert!(half.check("x").is_err());
+        let mixed = NatsAuth { creds_file: Some(&u), user_file: Some(&u), password_file: Some(&pw) };
+        assert!(mixed.check("x").is_err());
     }
 }

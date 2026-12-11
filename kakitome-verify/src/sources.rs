@@ -204,7 +204,16 @@ async fn keys(sink: &str, source: &Source, timeout: Duration) -> Result<Extracte
             first_seq,
             last_seq,
             creds_file,
-        } => jetstream(sink, url, stream, *first_seq, *last_seq, creds_file.as_deref(), timeout).await,
+            user_file,
+            password_file,
+        } => {
+            let auth = kakitome::config::NatsAuth {
+                creds_file: creds_file.as_deref(),
+                user_file: user_file.as_deref(),
+                password_file: password_file.as_deref(),
+            };
+            jetstream(sink, url, stream, *first_seq, *last_seq, auth, timeout).await
+        }
     }
 }
 
@@ -227,14 +236,17 @@ async fn jetstream(
     stream: &str,
     first: Option<u64>,
     last: Option<u64>,
-    creds: Option<&std::path::Path>,
+    auth: kakitome::config::NatsAuth<'_>,
     timeout: Duration,
 ) -> Result<Extracted, VerifyError> {
     use async_nats::jetstream::consumer::DeliverPolicy;
     use async_nats::jetstream::consumer::pull::OrderedConfig;
     let f = fail(sink);
     let mut opts = async_nats::ConnectOptions::new();
-    if let Some(c) = creds {
+    if let Some((user, password)) = auth.user_and_password().map_err(|e| f(e.to_string()))? {
+        opts = opts.user_and_password(user, password);
+    }
+    if let Some(c) = auth.creds_file {
         opts = opts.credentials_file(c).await.map_err(|e| f(e.to_string()))?;
     }
     let client = opts.connect(url).await.map_err(|e| f(e.to_string()))?;

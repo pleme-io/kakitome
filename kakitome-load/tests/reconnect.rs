@@ -181,6 +181,8 @@ fn bad_client_settings_are_refused() {
             ack_timeout_ms: 1_000,
             max_attempts: 3,
             creds_file: None,
+            user_file: None,
+            password_file: None,
         }),
         ..LoadConfig::default()
     };
@@ -254,6 +256,8 @@ async fn a_vanished_broker_stalls_pubacks_for_seconds_not_minutes() {
         ack_timeout_ms: 1_000,
         max_attempts: 25,
         creds_file: None,
+        user_file: None,
+        password_file: None,
     };
     let t = Timed {
         inner: Nats::connect(&out, &client, 1).await.unwrap(),

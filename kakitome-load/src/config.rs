@@ -49,6 +49,21 @@ pub struct NatsOutput {
     pub max_attempts: u32,
     #[serde(default)]
     pub creds_file: Option<PathBuf>,
+    #[serde(default)]
+    pub user_file: Option<PathBuf>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+}
+
+impl NatsOutput {
+    #[must_use]
+    pub fn auth(&self) -> kakitome::config::NatsAuth<'_> {
+        kakitome::config::NatsAuth {
+            creds_file: self.creds_file.as_deref(),
+            user_file: self.user_file.as_deref(),
+            password_file: self.password_file.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,6 +425,7 @@ impl Validate for LoadConfig {
                 if n.max_attempts == 0 || n.ack_timeout_ms == 0 {
                     return bad("output.nats max_attempts and ack_timeout_ms must be at least 1");
                 }
+                n.auth().check("output.nats")?;
             }
             Output::Http(h) => self.validate_http(h)?,
             Output::HttpSinks(hs) => {
@@ -492,6 +508,14 @@ output:
         assert_eq!(c.stop, Stop::DurationS(30));
         let Output::Nats(n) = c.output else { panic!("not nats") };
         assert_eq!(n.max_attempts, 3);
+    }
+
+    #[test]
+    fn nats_user_and_password_files_go_together() {
+        let base = "output: {nats: {url: 'nats://h:4222', subject: s";
+        assert!(p(&format!("{base}, user_file: /u, password_file: /p}}}}")).is_ok());
+        assert!(p(&format!("{base}, user_file: /u}}}}")).is_err());
+        assert!(p(&format!("{base}, creds_file: /c, user_file: /u, password_file: /p}}}}")).is_err());
     }
 
     #[test]

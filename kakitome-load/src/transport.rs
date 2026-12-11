@@ -81,6 +81,13 @@ impl Nats {
             .client_capacity(settings.reconnect_buffer)
             .max_reconnects(None)
             .reconnect_delay_callback(move |attempt| delays.reconnect_delay(attempt, entropy()));
+        if let Some((user, password)) = cfg
+            .auth()
+            .user_and_password()
+            .map_err(|e| LoadError::Connect(e.to_string()))?
+        {
+            opts = opts.user_and_password(user, password);
+        }
         if let Some(creds) = &cfg.creds_file {
             opts = opts
                 .credentials_file(creds)
