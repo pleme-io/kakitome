@@ -200,10 +200,45 @@ fn ledger_of(keys: impl Iterator<Item = (RecordKey, Option<u64>)>) -> AckLedger 
     a.seal()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Absorbed {
+    pub upstream_duplicates: u64,
+    pub stored_duplicates: u64,
+    pub absorbed: u64,
+}
+
+#[must_use]
+pub fn absorbed(upstream: &[RecordKey], sink: &[RecordKey]) -> Absorbed {
+    let count = |keys: &[RecordKey]| {
+        let mut m: HashMap<RecordKey, u64> = HashMap::with_capacity(keys.len());
+        for k in keys {
+            *m.entry(*k).or_insert(0) += 1;
+        }
+        m
+    };
+    let up = count(upstream);
+    let down = count(sink);
+    let mut out = Absorbed {
+        upstream_duplicates: 0,
+        stored_duplicates: down.values().map(|n| n - 1).sum(),
+        absorbed: 0,
+    };
+    for (k, u) in &up {
+        out.upstream_duplicates += u - 1;
+        let kept = down.get(k).copied().unwrap_or(0).max(1);
+        out.absorbed += u.saturating_sub(kept);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SinkOutcome {
     #[serde(flatten)]
     pub report: SinkReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absorbed: Option<Absorbed>,
     pub rejected: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<JudgedWindow>,
@@ -230,6 +265,7 @@ pub struct Verdict {
 #[derive(Debug, Clone)]
 pub struct SinkInput {
     pub name: String,
+    pub upstream: Option<String>,
     pub receipts: Receipts,
     pub extracted: Extracted,
     pub window: Option<JudgedWindow>,
@@ -259,6 +295,7 @@ pub fn judge(
             .into_iter()
             .map(|(name, extracted)| SinkInput {
                 name,
+                upstream: None,
                 receipts: receipts.clone(),
                 extracted,
                 window: None,
@@ -289,6 +326,7 @@ pub fn judge_each(sinks: Vec<SinkInput>, control: GapSpec, max_duplicates: u64) 
     for s in sinks {
         let SinkInput {
             name,
+            upstream,
             receipts,
             extracted,
             window,
@@ -325,10 +363,20 @@ pub fn judge_each(sinks: Vec<SinkInput>, control: GapSpec, max_duplicates: u64) 
         delivered.insert(name, extracted.keys.iter().copied().map(KeyRecord::from).collect::<Vec<_>>());
         outcomes.push(SinkOutcome {
             report,
+            upstream,
+            absorbed: None,
             rejected: extracted.rejected,
             window,
             minutes,
         });
+    }
+    for o in &mut outcomes {
+        if let Some(u) = &o.upstream {
+            let keys = |n: &str| -> Vec<RecordKey> {
+                delivered.get(n).map(|v| v.iter().copied().map(RecordKey::from).collect()).unwrap_or_default()
+            };
+            o.absorbed = Some(absorbed(&keys(u), &keys(&o.report.sink)));
+        }
     }
     let clean = outcomes
         .iter()
@@ -350,6 +398,9 @@ pub fn judge_each(sinks: Vec<SinkInput>, control: GapSpec, max_duplicates: u64) 
             "positive_control": control.to_string(),
             "delivered": outcomes.iter().map(|o| (o.report.sink.clone(), o.report.delivered)).collect::<BTreeMap<_, _>>(),
             "rejected": outcomes.iter().map(|o| (o.report.sink.clone(), o.rejected)).collect::<BTreeMap<_, _>>(),
+            "distinct": outcomes.iter().map(|o| (o.report.sink.clone(), o.report.distinct)).collect::<BTreeMap<_, _>>(),
+            "duplicates_stored": outcomes.iter().map(|o| (o.report.sink.clone(), o.report.duplicates)).collect::<BTreeMap<_, _>>(),
+            "duplicates_absorbed": outcomes.iter().filter_map(|o| o.absorbed.map(|a| (o.report.sink.clone(), a.absorbed))).collect::<BTreeMap<_, _>>(),
         })),
     };
     let ensaio = EnsaioLedger {
@@ -412,6 +463,7 @@ pub async fn verify(cfg: &VerifyConfig) -> Result<Verdict, VerifyError> {
         };
         sinks.push(SinkInput {
             name: s.name.clone(),
+            upstream: s.upstream.clone(),
             receipts,
             extracted,
             window,
@@ -528,7 +580,7 @@ mod tests {
     fn judged(r: Receipts, s: Extracted, w: Window, t: &HashMap<RecordKey, u64>) -> Result<Verdict, VerifyError> {
         let (receipts, extracted, window) = windowed(r, s, t, w)?;
         judge_each(
-            vec![SinkInput { name: "rx".into(), receipts, extracted, window: Some(window), minutes: Vec::new() }],
+            vec![SinkInput { name: "rx".into(), upstream: None, receipts, extracted, window: Some(window), minutes: Vec::new() }],
             gap("1/0/10-19"),
             0,
         )
@@ -589,6 +641,47 @@ mod tests {
         assert!((m[0].mean_lag_s - 3.0).abs() < 1e-9 && (m[0].max_lag_s - 5.0).abs() < 1e-9, "{m:?}");
         assert_eq!((m[1].minute_unix_s, m[1].received), (180, 1));
         assert!((m[1].max_lag_s - 70.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn absorbed_counts_upstream_copies_the_sink_kept_once() {
+        let k = |s: u64| RecordKey::new(1, 0, s);
+        let up = [k(0), k(1), k(1), k(2), k(2), k(2), k(3)];
+        let a = absorbed(&up, &[k(0), k(1), k(2), k(3)]);
+        assert_eq!(a, Absorbed { upstream_duplicates: 3, stored_duplicates: 0, absorbed: 3 });
+        let a = absorbed(&up, &[k(0), k(1), k(1), k(2), k(3)]);
+        assert_eq!(a, Absorbed { upstream_duplicates: 3, stored_duplicates: 1, absorbed: 2 });
+        let a = absorbed(&up, &[k(0), k(3)]);
+        assert_eq!(a, Absorbed { upstream_duplicates: 3, stored_duplicates: 0, absorbed: 3 });
+        let a = absorbed(&[k(0)], &[k(0), k(0), k(0)]);
+        assert_eq!(a, Absorbed { upstream_duplicates: 0, stored_duplicates: 2, absorbed: 0 });
+    }
+
+    #[test]
+    fn a_sink_with_an_upstream_reports_what_it_absorbed() {
+        let r = receipts(10, 1..=0);
+        let stream = sink((0..10).chain([4, 4, 7]));
+        let warehouse = sink((0..10).chain([7]));
+        let v = judge_each(
+            vec![
+                SinkInput { name: "stream".into(), upstream: None, receipts: r.clone(), extracted: stream, window: None, minutes: Vec::new() },
+                SinkInput { name: "warehouse".into(), upstream: Some("stream".into()), receipts: r, extracted: warehouse, window: None, minutes: Vec::new() },
+            ],
+            gap("1/0/1-2"),
+            3,
+        )
+        .unwrap();
+        assert!(v.report.sinks[0].absorbed.is_none());
+        let w = &v.report.sinks[1];
+        assert_eq!((w.report.distinct, w.report.duplicates), (10, 1));
+        assert_eq!(w.absorbed, Some(Absorbed { upstream_duplicates: 3, stored_duplicates: 1, absorbed: 2 }));
+        let detail = v.observation.detail.unwrap();
+        assert_eq!(detail["duplicates_absorbed"]["warehouse"], 2);
+        assert_eq!(detail["duplicates_stored"]["stream"], 3);
+        assert_eq!(detail["distinct"]["warehouse"], 10);
+        let json = serde_json::to_value(&v.report).unwrap();
+        assert_eq!(json["sinks"][1]["absorbed"]["absorbed"], 2);
+        assert_eq!(json["sinks"][1]["upstream"], "stream");
     }
 
     #[test]

@@ -183,6 +183,7 @@ fn bad_client_settings_are_refused() {
             creds_file: None,
             user_file: None,
             password_file: None,
+            event_id_header: Some("Event-Id".into()),
         }),
         ..LoadConfig::default()
     };
@@ -258,6 +259,7 @@ async fn a_vanished_broker_stalls_pubacks_for_seconds_not_minutes() {
         creds_file: None,
         user_file: None,
         password_file: None,
+        event_id_header: Some("Event-Id".into()),
     };
     let t = Timed {
         inner: Nats::connect(&out, &client, 1).await.unwrap(),

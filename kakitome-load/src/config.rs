@@ -15,6 +15,7 @@ use crate::shape::Shape;
 pub enum Incarnation {
     Next,
     Fixed(u64),
+    Clock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,8 @@ pub struct NatsOutput {
     pub user_file: Option<PathBuf>,
     #[serde(default)]
     pub password_file: Option<PathBuf>,
+    #[serde(default = "defaults::event_id_header")]
+    pub event_id_header: Option<String>,
 }
 
 impl NatsOutput {
@@ -255,6 +258,9 @@ mod defaults {
     pub const fn linger_ms() -> u64 {
         200
     }
+    pub fn event_id_header() -> Option<String> {
+        Some("Event-Id".into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -426,6 +432,13 @@ impl Validate for LoadConfig {
                     return bad("output.nats max_attempts and ack_timeout_ms must be at least 1");
                 }
                 n.auth().check("output.nats")?;
+                if n
+                    .event_id_header
+                    .as_deref()
+                    .is_some_and(|h| h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                {
+                    return bad("output.nats.event_id_header must be a header name [A-Za-z0-9_-]+, or null for none");
+                }
             }
             Output::Http(h) => self.validate_http(h)?,
             Output::HttpSinks(hs) => {
@@ -468,6 +481,16 @@ impl LoadConfig {
                 )))
             }
             (Incarnation::Fixed(n), _) => Ok(n),
+            (Incarnation::Clock, _) => {
+                let n = kakitome::event::now_unix_ns();
+                if existing.is_some_and(|l| l.entries.iter().any(|e| e.producer == self.producer && e.incarnation >= n)) {
+                    return Err(Error::ConfigInvalid(format!(
+                        "incarnation clock {n} is not above every incarnation of producer {} in the ledger; the clock went back",
+                        self.producer
+                    )));
+                }
+                Ok(n)
+            }
         }
     }
 }
@@ -618,6 +641,18 @@ output:
         assert_eq!(c.resolve_incarnation(None).unwrap(), 0);
         assert_eq!(c.resolve_incarnation(Some(&ledger_with(1, 4))).unwrap(), 5);
         assert_eq!(c.resolve_incarnation(Some(&ledger_with(2, 4))).unwrap(), 0);
+    }
+
+    #[test]
+    fn clock_incarnation_is_new_per_start_whatever_the_ledger() {
+        let c = p("producer: 1\nincarnation: clock").unwrap();
+        let a = c.resolve_incarnation(None).unwrap();
+        let b = c.resolve_incarnation(Some(&ledger_with(1, a))).unwrap();
+        assert!(b > a && a > 1_700_000_000_000_000_000, "{a} {b}");
+        assert!(c.resolve_incarnation(Some(&ledger_with(1, u64::MAX))).is_err());
+        assert!(c.resolve_incarnation(Some(&ledger_with(2, u64::MAX))).is_ok());
+        let next = p("producer: 1\nincarnation: next").unwrap();
+        assert_eq!(next.resolve_incarnation(None).unwrap(), 0, "a fresh ledger restarts next at 0: the P6 reuse");
     }
 
     #[test]

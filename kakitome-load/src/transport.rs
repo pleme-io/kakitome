@@ -70,6 +70,7 @@ pub struct Nats {
     js: async_nats::jetstream::Context,
     subject: String,
     max_attempts: u32,
+    event_id_header: Option<String>,
 }
 
 impl Nats {
@@ -104,6 +105,7 @@ impl Nats {
             js,
             subject: settings.subject_for(&cfg.subject, producer),
             max_attempts: cfg.max_attempts,
+            event_id_header: cfg.event_id_header.clone(),
         })
     }
 }
@@ -141,7 +143,11 @@ impl Nats {
             Err(e) => return Delivery::failed(e),
         };
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", MsgId(event.key()).to_string().as_str());
+        let id = MsgId(event.key()).to_string();
+        headers.insert("Nats-Msg-Id", id.as_str());
+        if let Some(h) = &self.event_id_header {
+            headers.insert(h.as_str(), id.as_str());
+        }
         let mut last = String::new();
         for _ in 0..self.max_attempts {
             let ack = match self

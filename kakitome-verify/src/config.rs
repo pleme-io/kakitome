@@ -87,6 +87,8 @@ pub struct SinkConfig {
     pub source: Source,
     #[serde(default)]
     pub load_sink: Option<String>,
+    #[serde(default)]
+    pub upstream: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -231,6 +233,13 @@ impl Validate for VerifyConfig {
                 Source::ReceiverFile { .. } => {}
             }
         }
+        for s in &self.sinks {
+            if let Some(u) = &s.upstream {
+                if u == &s.name || !names.contains(u.as_str()) {
+                    return bad(format!("sink {}: upstream `{u}` must name another sink", s.name));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -292,6 +301,10 @@ mod tests {
         assert!(p("positive_control: 1/0/1\nwindow: {from_unix_s: 9, until_unix_s: 9}\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
         assert!(p("positive_control: 1/0/1\nwindow: {from: 9}\nsinks: [{name: f, source: {receiver_file: {path: x}}}]").is_err());
         assert!(p("positive_control: 1/0/1\nsinks: [{name: f, load_sink: '', source: {receiver_file: {path: x}}}]").is_err());
+        assert!(p("positive_control: 1/0/1\nsinks: [{name: f, upstream: f, source: {receiver_file: {path: x}}}]").is_err());
+        assert!(p("positive_control: 1/0/1\nsinks: [{name: f, upstream: g, source: {receiver_file: {path: x}}}]").is_err());
+        let u = p("positive_control: 1/0/1\nsinks: [{name: g, source: {receiver_file: {path: y}}}, {name: f, upstream: g, source: {receiver_file: {path: x}}}]").unwrap();
+        assert_eq!(u.sinks[1].upstream.as_deref(), Some("g"));
         let w = p("positive_control: 1/0/1\nwindow: {from_unix_s: 9}\nsinks: [{name: f, load_sink: a, source: {receiver_file: {path: x}}}]").unwrap();
         assert_eq!(w.window, Some(Window { from_unix_s: Some(9), until_unix_s: None }));
         assert_eq!(w.sinks[0].load_sink.as_deref(), Some("a"));

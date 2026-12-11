@@ -15,10 +15,11 @@ sinks:
         url: nats://nats:4222
         stream: LOAD
   - name: warehouse
+    upstream: stream
     source:
       clickhouse:
         url: http://clickhouse:8123/
-        query: SELECT producer, incarnation, sequence FROM events WHERE ts > now() - INTERVAL 1 HOUR
+        query: SELECT event_id FROM events FINAL WHERE received_at > now() - INTERVAL 1 HOUR
         user: reader
         password_file: /secrets/clickhouse/password
   - name: lake

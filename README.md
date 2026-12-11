@@ -48,7 +48,9 @@ A record body (the default HTTP template, the NATS payload and the stdout line):
 ```
 
 On NATS the `Nats-Msg-Id` header is the message id, so a retried publish is
-deduplicated by the stream. One ledger line per record and HTTP sink:
+deduplicated by the stream inside its window. The same value goes out as the
+`Event-Id` header (`output.nats.event_id_header`, `null` for none): the
+permanent event id a sink can deduplicate on with no window. One ledger line per record and HTTP sink:
 
 ```json
 {"producer":1,"incarnation":0,"sequence":42,"outcome":"acked","published_at":"…","acked_at":"…","stream_seq":9001,"event_time_ns":1767225600000000000,"sink":"collector"}
@@ -63,7 +65,7 @@ With a `shape`, a record also carries its variant's fields, and its length is
 the variant's `length` within `length_jitter`.
 
 Key extraction is the same everywhere: an object with numeric
-`producer`/`incarnation`/`sequence`, or a `msg_id` string, found at any depth,
+`producer`/`incarnation`/`sequence`, or an `event_id` or `msg_id` string, found at any depth,
 also inside a string that holds JSON (a log line or a `_raw` field).
 
 ## Configuration
@@ -77,7 +79,7 @@ files: [`examples/`](examples/).
 | Field | Default | Meaning |
 |---|---|---|
 | `producer` | `0` | producer id |
-| `incarnation` | `next` | `next` = one above the ledger's highest for this producer; `{fixed: N}` refuses an N the ledger already holds |
+| `incarnation` | `next` | `next` = one above the ledger's highest for this producer (a new ledger file starts again at 0 and reuses ids); `clock` = start time in ns, new on every start whatever the ledger; `{fixed: N}` refuses an N the ledger already holds |
 | `start_sequence` | `0` | first sequence |
 | `rate_per_s`, `burst` | `100`, `10` | leaky bucket: steady rate, catch-up allowance |
 | `stop` | `{count: 1000}` | or `{duration_s: N}`; SIGTERM drains and seals |
@@ -85,7 +87,7 @@ files: [`examples/`](examples/).
 | `max_in_flight` | `64` | concurrent unacknowledged sends |
 | `ledger` | `ledger.jsonl` | the receipt ledger |
 | `planted_gap` | none | `{first, last}`: sequences recorded `planted` and never sent |
-| `output` | `stdout` | `stdout`, `{nats: {url, subject, ack_timeout_ms, max_attempts, creds_file}}`, `{http: {…}}` or `{http_sinks: [{name, …}]}` |
+| `output` | `stdout` | `stdout`, `{nats: {url, subject, ack_timeout_ms, max_attempts, creds_file, event_id_header}}`, `{http: {…}}` or `{http_sinks: [{name, …}]}` |
 | `linger_s` | `0` | stay alive after sealing |
 | `shape` | none | a measured workload: a weighted mix of record variants and a rate curve |
 | `backfill` | none | event times from a past range instead of now |
@@ -144,7 +146,7 @@ every shape variant, and every `{{field.NAME}}` is a field of every variant.
 | `positive_control` | required | `producer/incarnation/first-last`: a delivered range the checker must report missing when it is removed |
 | `max_duplicates` | `0` | the `report` exit-code bound |
 | `timeout_ms` | `30000` | per sink request |
-| `sinks` | required | `{name, source, load_sink}` list; `load_sink` judges the sink against the records that load HTTP sink acked (default: acked by any) |
+| `sinks` | required | `{name, source, load_sink, upstream}` list; `load_sink` judges the sink against the records that load HTTP sink acked (default: acked by any); `upstream` names the sink this one reads from (the stream), and the report adds `absorbed: {upstream_duplicates, stored_duplicates, absorbed}` |
 | `window` | none | `{from_unix_s, until_unix_s}`: judge only records with an event time in the range; without `until_unix_s`, up to the newest record the sink holds, so a reader still behind is not loss |
 
 With a receiver source, the `report` gives each sink `minutes`: per minute of
@@ -158,6 +160,11 @@ minus event time, seconds). A `window` needs a ledger with event times.
 | `clickhouse: {url, query, user, password_file}` | `query` + `FORMAT JSONEachRow`, `readonly=1`; alias the key columns |
 | `object_store: {url, options, format}` | every object under the prefix (`s3://`, `gs://`, `az://`, `file://`); NDJSON, gzip by name, magic or `format` |
 | `jetstream: {url, stream, first_seq, last_seq, creds_file}` | the stream by sequence range; key from `Nats-Msg-Id` |
+
+Every sink reports `distinct` (distinct event ids) and `duplicates` (copies
+stored beyond the first). A table deduplicated by event id at merge time
+(`ReplacingMergeTree ORDER BY event_id`) is read exactly with `FINAL`; read it
+twice, with and without `FINAL`, to see copies stored before a merge.
 | `splunk: {url, search, token_file, earliest, latest, export_path, auth_scheme, ca_file}` | the export endpoint; **final rows only**, preview rows are ignored |
 </details>
 

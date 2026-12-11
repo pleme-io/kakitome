@@ -77,6 +77,7 @@ fn file_sink(name: &str, path: &Path) -> SinkConfig {
     SinkConfig {
         name: name.into(),
         load_sink: None,
+        upstream: None,
         source: Source::ReceiverFile { path: path.to_path_buf() },
     }
 }
@@ -121,6 +122,7 @@ async fn clean_run_proves_delivery_across_sink_kinds() {
             SinkConfig {
                 name: "lake".into(),
                 load_sink: None,
+                upstream: None,
                 source: Source::ObjectStore {
                     url: format!("file://{}/lake/", run.dir.path().display()),
                     options: BTreeMap::new(),
@@ -303,6 +305,7 @@ async fn http_sinks_read_final_rows_only() {
             SinkConfig {
                 name: "ch".into(),
                 load_sink: None,
+                upstream: None,
                 source: Source::Clickhouse {
                     url: format!("http://{addr}/"),
                     query: "SELECT producer, incarnation, sequence FROM events;".into(),
@@ -313,6 +316,7 @@ async fn http_sinks_read_final_rows_only() {
             SinkConfig {
                 name: "splunk".into(),
                 load_sink: None,
+                upstream: None,
                 source: Source::Splunk {
                     url: format!("http://{addr}"),
                     search: "search index=load".into(),

@@ -78,6 +78,7 @@ fn load_cfg(url: &str, ledger: &Path, incarnation: Incarnation, planted: Option<
             creds_file: None,
             user_file: None,
             password_file: None,
+            event_id_header: Some("Event-Id".into()),
         }),
         ..LoadConfig::default()
     }
@@ -139,6 +140,7 @@ async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
         sinks: vec![SinkConfig {
             name: "stream".into(),
             load_sink: None,
+            upstream: None,
             source: Source::Jetstream {
                 url: server.url.clone(),
                 stream: "LOAD".into(),
@@ -157,6 +159,10 @@ async fn load_to_jetstream_then_verify_catches_a_deleted_message() {
     assert_eq!(v.report.sinks[0].report.delivered, 995);
     assert_eq!(v.ensaio.acked.len(), 1000);
     assert!(v.ensaio.acked.iter().filter(|k| k.stream_seq.is_some()).count() == 995);
+    let first_msg = stream.get_raw_message(1).await.unwrap();
+    let id = first_msg.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_owned());
+    assert!(id.is_some());
+    assert_eq!(first_msg.headers.get("Event-Id").map(|v| v.as_str().to_owned()), id, "the load sends the event id header");
 
     let victim = acked.iter().find(|e| e.incarnation == 1 && e.sequence == 321).unwrap();
     assert!(stream.delete_message(victim.stream_seq.unwrap()).await.unwrap());
@@ -243,6 +249,7 @@ async fn load_and_verify_log_in_with_user_and_password_files() {
         sinks: vec![SinkConfig {
             name: "stream".into(),
             load_sink: None,
+            upstream: None,
             source: Source::Jetstream {
                 url: server.url.clone(),
                 stream: "LOAD".into(),

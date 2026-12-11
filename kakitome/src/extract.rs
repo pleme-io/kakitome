@@ -35,9 +35,9 @@ fn direct(m: &serde_json::Map<String, Value>) -> Option<RecordKey> {
     if let (Some(p), Some(i), Some(s)) = (n("producer"), n("incarnation"), n("sequence")) {
         return Some(RecordKey::new(p, i, s));
     }
-    m.get("msg_id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<MsgId>().ok())
+    ["event_id", "msg_id"]
+        .iter()
+        .find_map(|f| m.get(*f).and_then(Value::as_str).and_then(|s| s.parse::<MsgId>().ok()))
         .map(|id| id.0)
 }
 
@@ -110,6 +110,10 @@ mod tests {
     #[test]
     fn msg_id_field() {
         let v = json!({"msg_id": "4:5:6"});
+        assert_eq!(extract_key(&v), Some(RecordKey::new(4, 5, 6)));
+        let v = json!({"event_id": "7:8:9", "msg_id": "4:5:6"});
+        assert_eq!(extract_key(&v), Some(RecordKey::new(7, 8, 9)));
+        let v = json!({"event_id": "not-a-key", "msg_id": "4:5:6"});
         assert_eq!(extract_key(&v), Some(RecordKey::new(4, 5, 6)));
     }
 
